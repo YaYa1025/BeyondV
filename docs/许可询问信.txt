@@ -1,0 +1,28 @@
+Subject: Policy clarification — read-only Chrome extension that augments the page the user is already viewing
+
+We are evaluating a user-installed Chrome extension for X content creators. Before building anything, we would like a written clarification on four points.
+
+The proposed behavior: when the user explicitly enables the extension, a content script reads only the X pages that the same user is personally viewing (For You, Following, search, profile, post detail). It derives aggregate analytics (view counts, engagement, follower counts, time-based growth) and displays them inline and in Chrome's native side panel. It performs no automated actions (no posting, liking, following, replying), runs no background scraping, accesses no other sites, and stores only derived records locally on the user's device. No data is uploaded to any third party.
+
+Questions:
+
+1. Does this read-only, user-initiated in-page augmentation count as prohibited "scraping" or "browser automation" under the Developer Policy and Automation Rules? Specifically, would reading only data X has already delivered to the browser (for example, view counts already present in the page's own state) with zero additional network requests be treated differently from making extra requests to X? Would the answer change if all metrics came from the official API instead of the rendered page?
+2. If it is prohibited, is there a licensed path (Enterprise agreement or written exception) for this specific use case? If so, which channel should we use and what information do you need?
+3. Is there any official way to retrieve the posts actually rendered in the authenticated user's personalized "For You" feed? If not, can you confirm that the reverse-chronological home timeline is the only feed endpoint available?
+4. For a side panel that shows derived aggregate analytics rather than full post display, which parts of the Display Requirements apply? Must full post anatomy and the X logo be shown? Is permission from the original content creator required?
+
+Additional context: we intend local-only storage with a 90-day retention window, we will honor deletion requests within 24 hours, and we will not use X data for surveillance, platform benchmarking, or model training. We are asking before any development or any purchase of API credits.
+
+================================================================
+发给 trademarks@x.com 时，只发下面这段（不要发上面整封）
+================================================================
+
+Subject: Display requirements for a Chrome side panel showing derived analytics
+
+Hello,
+
+We are evaluating a user-installed Chrome extension for X content creators. Its side panel would show derived aggregate analytics (counts, ratios, rankings) rather than full post display, and would link back to the original post on X.
+
+Could you clarify which parts of the Display Requirements apply in this case? In particular: must the full post anatomy and the X logo be shown when we only display derived numbers? And is permission from the original content creator required?
+
+We have not started development and have not purchased any API credits. Thank you.

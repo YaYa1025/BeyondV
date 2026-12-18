@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>蓝 V 对比</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0}
+@scope (.Compare) {
+*{box-sizing:border-box}
+body{margin:0}
+button,input{color:inherit;background:none;font:inherit;border:none;padding:0}
+button{cursor:pointer;transition:background .2s,transform .22s}
+button:active{transform:scale(.975)}
+button:focus-visible,input:focus-visible{outline:2px solid #008aff;outline-offset:-2px}
+main{height:760px;width:390px;overflow:auto;scrollbar-width:none;padding:0 16px 22px;border-radius:32px;background:#101013;color:white;font:14px/1.45 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header,.line,.title,.seg{display:flex;align-items:center;gap:8px}
+header{height:56px;margin:0 6px;font-size:16px;letter-spacing:-.4px}
+small,footer{color:#b7b7c1;font-size:12px;letter-spacing:0}
+.end{margin-left:auto}
+.title{margin:4px 6px 15px}
+h1{margin:0;font-size:29px;letter-spacing:-1px}
+h2{font-size:16px;margin:0}
+.seg{padding:3px;border-radius:22px;background:#29292e;gap:0;margin-bottom:20px}
+.seg button{flex:1;font-size:13px;line-height:32px;border-radius:20px}
+.seg button:hover{background:#38383d}
+.seg button.active{background:#55555b;font-weight:600}
+.card{position:relative;border-radius:25px;padding:18px;color:#141727;overflow:hidden;box-shadow:inset 0 1px #ffffff65,0 -4px 12px #0001}
+.card small{color:#384056}
+.card:before{content:"";position:absolute;right:-72px;top:-95px;width:226px;height:226px;background:repeating-radial-gradient(ellipse,transparent 0 5px,#ffffff33 6px 6.8px);border-radius:50%;pointer-events:none}
+.card>*{position:relative}
+footer{padding:15px 6px 0;text-align:center}
+.link{color:#70baff}
+.link:hover{text-decoration:underline}
+.hero{background:#b8d7ff;padding:22px 21px 45px}
+.big{font-size:64px;letter-spacing:-3px;line-height:1.2;margin:5px 0 14px;font-weight:650}
+.track{height:16px;border-radius:12px;overflow:hidden;background:#fff9}
+.fill{height:100%;background:#135dde;border-radius:12px;transition:width .4s}
+.legend{display:flex;justify-content:space-between;margin-top:10px;font-size:13px}
+.group{margin-top:-23px;padding:20px 21px 41px;background:#fcd2ad}
+.group:last-of-type{background:#d7c9fc;padding-bottom:20px}
+.stats{display:flex;margin-top:16px;gap:12px}
+.stats div{flex:1}
+.stats b{font-size:19px;display:block}
+.group .end{display:flex}
+img{width:31px;height:31px;border:2px solid #fffc;border-radius:50%;margin-left:-8px}
+footer{text-align:left;line-height:1.8}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+}
+</style>
+</helmet>
+<div class="Compare"><main>
+<header><svg width="23" height="23" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#101622"/><path fill="white" d="M6 7H12L17 19L22 7H28L19 26H14Z"/><path d="M21 7H28L25 13H18Z" fill="#3888ff"/></svg><strong>BeyondV</strong><small class="end">@studio · 示例数据</small></header>
+<div class="title"><h1>蓝 V 对比</h1><small class="end">今日已看 6 帖</small></div>
+<div class="seg"><sc-for list="{{tabs}}" as="t" hint-placeholder-count="2"><button class="{{t.style}}" onClick="{{t.go}}">{{t.label}}</button></sc-for></div>
+<section class="card hero"><h2>{{label}}</h2><div class="big">{{share}}%</div>
+<div class="track"><div class="fill" style="width:{{share}}%"></div></div>
+<div class="legend"><b>蓝 V　{{blue}}</b><span>无标记　{{plain}}</span></div></section>
+<sc-for list="{{groups}}" as="g" hint-placeholder-count="2">
+<section class="card group">
+<div class="line"><h2>{{g.name}}</h2><small>{{g.count}} 帖</small><span class="end"><sc-for list="{{g.faces}}" as="photo" hint-placeholder-count="2"><img src="{{photo}}" alt=""></sc-for></span></div>
+<div class="stats"><div><small>总浏览</small><b>{{g.sum}}</b></div><div><small>平均浏览</small><b>{{g.avg}}</b></div><div><small>中位数</small><b>{{g.mid}}</b></div></div>
+</section></sc-for>
+<footer>有效样本 6 帖，排除 0 帖。这里只比较今天看过的帖子，无法判断蓝 V 是否带来了更多浏览。</footer>
+</main></div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":760}}'>
+class Component extends DCLogic {
+ state={index:0};
+ renderVals(){
+  const index=this.state.index,photos=["/_blob/d8dab29a5736d5c2b0084d720d3db02c","/_blob/a634d4f02fe5b77804943c1d74b8d70e","/_blob/f07b84f12ef125cbb837a7bd64da4019","/_blob/6cff624a3918ef93fa859e2c4cdb4634","/_blob/9aac54d62e727561f6958213b8a36492","/_blob/ee794ad2b1016f820a8dffbfe5602d0e"];
+  const tabs=['浏览量','帖子数'].map((label,i)=>({label,style:index===i?'active':'',go:()=>this.setState({index:i})}));
+  return {tabs,label:index?'蓝 V 帖数占比':'蓝 V 浏览占比',share:index?33.3:60,blue:index?'2 帖':'18 万',plain:index?'4 帖':'12 万',
+   groups:[{name:'蓝 V',count:2,sum:'180,000',avg:'90,000',mid:'90,000',faces:[photos[0],photos[3]]},
+    {name:'无标记',count:4,sum:'120,000',avg:'30,000',mid:'30,000',faces:[photos[1],photos[2],photos[4],photos[5]]}]};
+ }
+}
+</script>
+</body>
+</html>

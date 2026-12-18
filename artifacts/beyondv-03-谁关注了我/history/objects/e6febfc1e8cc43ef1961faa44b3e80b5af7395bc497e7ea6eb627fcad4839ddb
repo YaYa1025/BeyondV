@@ -1,0 +1,48 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-17T15:13:25.697Z"
+  },
+  "title": "BeyondV 03 · 谁关注了我",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Grid.dc.html": {
+      "h": 760,
+      "y": 0,
+      "is_interactive": true,
+      "x": 940,
+      "w": 390,
+      "title": "C · 玻璃空间",
+      "radius": 32
+    },
+    "Main.dc.html": {
+      "h": 760,
+      "y": 0,
+      "is_interactive": true,
+      "x": 0,
+      "w": 390,
+      "title": "A · 分组通讯录",
+      "radius": 32
+    },
+    "Roster.dc.html": {
+      "h": 760,
+      "y": 0,
+      "is_interactive": true,
+      "x": 470,
+      "w": 390,
+      "title": "B · 叠放卡包",
+      "radius": 32
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Roster.dc.html",
+    "Grid.dc.html"
+  ],
+  "notes": {},
+  "designSystems": []
+}

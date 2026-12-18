@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BeyondV · 粉丝侧栏</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+*{box-sizing:border-box}
+body{margin:0}
+main{width:390px;height:760px;background:white;color:#101622;font:14px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;padding:0 20px;overflow:auto}
+header,.line,label,.row,nav,footer{display:flex;align-items:center;gap:9px}
+header{height:65px;border-bottom:1px solid #e6e8ec;font-size:18px;letter-spacing:-.5px}
+small,footer{color:#606a79;font-size:12px;letter-spacing:0}
+.end{margin-left:auto}
+h1{font-size:24px;letter-spacing:-1px;margin:22px 0 2px}
+button,input{font:inherit;background:none;border:0;color:inherit;padding:0}
+button{cursor:pointer;transition:background .18s,color .18s,transform .16s}
+button:active{transform:scale(.98)}
+.link{font-size:13px;color:#1064dd}
+.link:hover{text-decoration:underline}
+.link:disabled{color:#687384;cursor:default;text-decoration:none}
+label{margin:18px 0 10px;background:#f3f5f8;border-radius:11px;height:42px;padding:0 13px;color:#606a79}
+label:focus-within{box-shadow:0 0 0 2px #1a73ff}
+input{outline:none;flex:1;min-width:0;color:#101622}
+nav{gap:0;border-bottom:1px solid #e6e8ec;position:relative;margin-bottom:5px}
+nav button{flex:1;padding:11px 0;color:#606a79}
+nav button:hover,.row:hover{background:#f4f8ff}
+nav button.active{font-weight:650;color:#1064dd}
+nav i{height:3px;position:absolute;bottom:-1px;width:33.333%;background:#1a73ff;border-radius:3px;transition:transform .25s}
+.row{width:100%;text-align:left;min-height:73px;border-radius:10px;padding:9px 6px;gap:11px}
+.avatar{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;font-size:17px;font-weight:650;position:relative}
+.dot{position:absolute;top:0;right:0;background:#1a73ff;width:11px;height:11px;border:2px solid white;border-radius:50%}
+.row small{display:block;margin-top:2px}
+.time{text-align:right;font-size:12px;font-variant-numeric:tabular-nums}
+.badge{color:#1269dc;font-size:11px;margin-left:5px}
+.detail{padding:13px 14px;background:#f4f8ff;border-radius:10px;font-size:13px;margin:0 0 6px;animation:enter .22s ease-out}
+.detail .line{justify-content:space-between;margin-bottom:5px}
+footer{border-top:1px solid #e6e8ec;padding:14px 0}
+.empty{text-align:center;padding:70px 0}
+.empty button{display:block;margin:12px auto}
+@keyframes enter{from{opacity:0;transform:translateY(-5px)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</helmet>
+<main>
+<header><svg width="27" height="27" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#101622"/><path fill="white" d="M6 7H12L17 19L22 7H28L19 26H14Z"/><path d="M21 7H28L25 13H18Z" fill="#3888ff"/></svg><strong>BeyondV</strong><small class="end">@studio · 示例数据</small></header>
+<h1>谁关注了我</h1>
+<div class="line"><small>本机记录 6 人 · {{unread}} 条未读</small><button class="link end" disabled="{{unread === 0}}" onClick="{{mark}}">{{markLabel}}</button></div>
+<label><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg><input aria-label="搜索粉丝" placeholder="搜索昵称或 @账号" value="{{query}}" onChange="{{search}}"></label>
+<nav><sc-for list="{{tabs}}" as="t" hint-placeholder-count="3"><button class="{{t.style}}" aria-pressed="{{t.active}}" onClick="{{t.select}}">{{t.label}}</button></sc-for><i style="transform: translateX({{offset}}%)"></i></nav>
+<sc-for list="{{rows}}" as="p" hint-placeholder-count="6">
+<button class="row" aria-expanded="{{p.open}}" onClick="{{p.toggle}}">
+<span class="avatar" style="background:{{p.bg}};color:{{p.ink}}">{{p.initial}}<sc-if hint-placeholder-val="{{ false }}" value="{{p.unread}}"><span class="dot"></span></sc-if></span>
+<span><strong>{{p.name}}</strong><sc-if hint-placeholder-val="{{ false }}" value="{{p.blue}}"><span class="badge">蓝 V</span></sc-if><small>@{{p.id}}</small></span>
+<span class="end time">{{p.time}}<small>{{p.source}}</small></span>
+</button>
+<sc-if hint-placeholder-val="{{ false }}" value="{{p.open}}"><section class="detail"><div class="line"><b>{{p.source}}</b>{{p.full}}</div><div class="line">关注关系<span>{{p.relation}}</span></div><small>{{p.note}}</small></section></sc-if>
+</sc-for>
+<sc-if hint-placeholder-val="{{ false }}" value="{{empty}}"><div class="empty">没有匹配的记录<button class="link" onClick="{{reset}}">查看全部粉丝</button></div></sc-if>
+<footer>关注时间来自通知。首次发现只代表本机首次看到。</footer>
+</main>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":760}}'>
+class Component extends DCLogic {
+ state={tab:0,query:'',opened:null,unread:['lin','mori','xi']};
+ renderVals(){
+  const people=[
+   ['林遇','lin',true,'今天 18:42',true,'互相关注','#dfeaff','#2554ae'],
+   ['Mori Studio','mori',false,'今天 16:08',false,'未回关','#ffead7','#a24c25'],
+   ['阿溪','xi',false,'今天 11:25',true,'未回关','#d9f2ec','#217263'],
+   ['Noah Park','noah',true,'昨天 22:03',true,'互相关注','#eee6ff','#6a4fa3'],
+   ['周小野','wildzhou',false,'昨天 13:20',false,'关系未知','#f8e3ea','#99416a'],
+   ['June','june',false,'昨天 09:17',true,'未回关','#e8ebef','#37465a']
+  ];
+  const {tab,query,opened,unread}=this.state;
+  const matches=(p,i)=>i===0||p[2]===(i===1);
+  const tabs=['全部','蓝 V','非蓝 V'].map((title,i)=>({
+   label:title+'  '+people.filter(p=>matches(p,i)).length,active:i===tab,style:i===tab?'active':'',
+   select:()=>this.setState({tab:i,opened:null})
+  }));
+  const rows=people.filter(p=>matches(p,tab)&&(p[0]+' @'+p[1]).toLowerCase().includes(query.trim().toLowerCase()))
+   .map(([name,id,blue,time,known,relation,bg,ink])=>({
+    name,id,blue,time,relation,bg,ink,initial:name[0],unread:unread.includes(id),open:opened===id,
+    source:known?'关注时间':'首次发现',full:time,
+    note:known?'记录来自 X 的关注通知。':'记录来自粉丝页，实际关注时间未知。',
+    toggle:()=>this.setState({opened:opened===id?null:id,unread:unread.filter(x=>x!==id)})
+   }));
+  return {tabs,offset:tab*100,query,rows,empty:!rows.length,unread:unread.length,
+   markLabel:unread.length?'全部已读':'已全部读完',mark:()=>this.setState({unread:[]}),
+   reset:()=>this.setState({tab:0,query:'',opened:null}),
+   search:e=>this.setState({query:e.target.value,opened:null})};
+ }
+}
+</script>
+</body>
+</html>

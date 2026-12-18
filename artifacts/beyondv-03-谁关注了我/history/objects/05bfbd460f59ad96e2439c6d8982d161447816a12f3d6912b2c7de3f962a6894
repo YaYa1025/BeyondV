@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>B · 叠放卡包</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+*{box-sizing:border-box}
+body{margin:0}
+main{--ink:#15151a;--sub:#64646e;--accent:#0068da;--field:#e6e6ec;--pill:#fff;--hair:#dcdce1;width:390px;height:704px;overflow:auto;scrollbar-width:none;padding:0 16px 18px;color:var(--ink);font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+button,input{background:none;border:0;font:inherit;color:inherit;padding:0}
+button{cursor:pointer;transition:transform .22s,background .22s}
+button:active{transform:scale(.975)}
+button:focus-visible,label:focus-within{outline:2px solid var(--accent);outline-offset:-2px}
+header,.line,label,nav,.row,.name,.day{display:flex;align-items:center;gap:8px}
+.end{margin-left:auto}
+small,footer,.when,.day{font-size:12px;color:var(--sub)}
+.line{margin:4px 6px 13px}
+h1{letter-spacing:-1.2px;font-size:29px;margin:0;font-weight:700}
+.count{color:white;background:#087eff;padding:0 8px;text-align:center;border-radius:18px;font:600 13px/23px "Segoe UI"}
+.link{color:var(--accent);font-weight:500}
+.link:hover{text-decoration:underline}
+.link:disabled{color:var(--sub);text-decoration:none;cursor:default}
+label{padding:0 14px;height:39px;background:var(--field);color:var(--sub);border-radius:20px}
+input{min-width:0;flex:1;color:var(--ink);outline:none}
+input::placeholder{color:var(--sub)}
+nav{position:relative;margin:12px 0 0;background:var(--field);border-radius:22px;padding:3px;gap:0}
+nav i{position:absolute;left:3px;top:3px;bottom:3px;width:calc((100% - 6px)/3);background:var(--pill);border-radius:18px;box-shadow:0 1px 4px #14112b20;transition:transform .34s cubic-bezier(.24,1.35,.48,1)}
+nav button{position:relative;flex:1;font-size:13px;line-height:29px;border-radius:20px}
+nav button:hover{background:#ffffff24}
+.active{font-weight:650}
+.day{margin:16px 12px 7px;font-size:13px;font-weight:600}
+.item{position:relative}
+.card{overflow:hidden;position:relative}
+.row{width:100%;padding:11px 15px;gap:12px;text-align:left;min-height:69px;position:relative}
+.row:hover{background:#8080900e}
+.avatar{position:relative;flex:none;width:46px;height:46px}
+img{width:100%;height:100%;border-radius:50%;object-fit:cover;display:block}
+.dot{position:absolute;right:-1px;top:1px;width:12px;height:12px;background:#007aff;border:2px solid white;border-radius:50%}
+.name{font-size:16px;gap:4px;letter-spacing:-.3px}
+.badge{color:#007aff}
+.identity small{display:block;margin-top:2px;font-size:13px}
+.when{text-align:right;font-variant-numeric:tabular-nums}
+.when small{display:block;margin-top:2px}
+.chev{color:var(--sub);opacity:.65;transition:transform .3s}
+.row[aria-expanded=true] .chev{transform:rotate(90deg)}
+.drawer{display:grid;grid-template-rows:0fr;opacity:0;transition:grid-template-rows .32s cubic-bezier(.2,.85,.3,1),opacity .25s}
+.drawer.reveal{grid-template-rows:1fr;opacity:1}
+.detail{overflow:hidden;min-height:0}
+.detail .line{margin:0 16px 6px;justify-content:space-between;font-size:13px}
+.detail small{display:block;margin:0 16px 14px}
+footer{text-align:center;padding:16px 0 6px}
+.empty{text-align:center;margin:70px 0}
+.empty button{display:block;margin:12px auto}
+.contacts .card{background:white}
+.contacts .first{border-radius:23px 23px 0 0}
+.contacts .last{border-radius:0 0 23px 23px}
+.contacts .first.last{border-radius:23px}
+.contacts .card:not(.last):after{content:"";position:absolute;bottom:0;right:0;left:72px;height:1px;background:var(--hair)}
+.wallet{height:760px;background:#101013;border-radius:32px;--ink:white;--sub:#b7b7c1;--accent:#70baff;--field:#29292e;--pill:#515157}
+.wallet header{height:56px;margin:0 6px;font-size:16px;letter-spacing:-.4px}
+.wallet header small{font-size:13px;letter-spacing:0}
+.wallet .count{background:#37373d}
+.wallet .people{margin-top:20px}
+.wallet .item+.item{margin-top:-31px}
+.wallet .card{--ink:#141727;--sub:#344054;color:var(--ink);background:var(--tone);border-radius:25px;box-shadow:inset 0 1px #ffffff85,0 -4px 12px #0000001c;padding-bottom:31px;transition:transform .3s}
+.wallet .item:last-child .card{padding-bottom:0}
+.wallet .card:hover{transform:translateY(-3px)}
+.wallet .row{min-height:79px;padding:13px 18px}
+.wallet .avatar{width:49px;height:49px}
+.wallet img{box-shadow:0 0 0 2px #ffffffa0}
+.wallet .name{font-size:17px}
+.wallet .when{font-weight:600}
+.wallet .chev,.wallet .day,.glass .day,.ripple{display:none}
+.wallet .ripple{display:block;position:absolute;right:-78px;top:-95px;width:236px;height:236px;border-radius:50%;background:repeating-radial-gradient(ellipse,transparent 0 5px,#ffffff27 6px 6.8px);transform:scaleX(1.3) rotate(30deg);pointer-events:none}
+.glass{--ink:#14223b;--sub:#3e506b;--accent:#084fae;--field:#ffffff61;--pill:#ffffffcf}
+.glass .line{margin-top:0}
+.glass label,.glass nav,.glass .card{border:1px solid #ffffff94;backdrop-filter:blur(22px) saturate(125%);box-shadow:inset 0 1px #ffffff5c,0 5px 18px #2e256809}
+.glass .card{border-radius:32px;background:linear-gradient(110deg,#ffffff99,#ffffff57)}
+.glass .people{margin-top:10px;display:flex;flex-direction:column;gap:5px}
+.glass .row{min-height:56px;padding:6px 17px}
+.glass .avatar{width:41px;height:41px}
+.glass .item:first-child .card{border-radius:31px;background:linear-gradient(135deg,#ffffff87,#ffffff32)}
+.glass .item:first-child .row{flex-direction:column;gap:4px;padding:12px 0 10px;text-align:center}
+.glass .item:first-child .avatar{width:76px;height:76px;margin-bottom:3px}
+.glass .item:first-child img{box-shadow:0 0 0 3px #ffffffc7,0 5px 15px #34244821}
+.glass .item:first-child .dot{width:15px;height:15px;top:3px;right:3px}
+.glass .item:first-child .name{font-size:19px}
+.glass .item:first-child .when{margin:0}
+.glass .item:first-child .when small{display:inline;margin-left:6px}
+.glass .item:first-child .chev{display:none}
+.glass footer{padding-top:11px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</helmet>
+<main class="{{layout}}">
+<sc-if value="{{showHeader}}" hint-placeholder-val="{{true}}"><header><svg width="23" height="23" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#101622"/><path fill="white" d="M6 7H12L17 19L22 7H28L19 26H14Z"/><path d="M21 7H28L25 13H18Z" fill="#3888ff"/></svg><strong>BeyondV</strong><small class="end">@studio</small></header></sc-if>
+<div class="line"><h1>谁关注了我</h1><span class="count" aria-label="{{pending}}">{{pending}}</span><button class="link end" disabled="{{unread === 0}}" onClick="{{mark}}">全部已读</button></div>
+<label><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg><input aria-label="搜索粉丝" placeholder="搜索昵称或 @账号" value="{{query}}" onChange="{{search}}"></label>
+<nav><i style="transform:translateX({{offset}}%)"></i><sc-for list="{{tabs}}" as="t" hint-placeholder-count="3"><button class="{{t.style}}" aria-pressed="{{t.active}}" onClick="{{t.select}}">{{t.label}}</button></sc-for></nav>
+<div class="people">
+<sc-for list="{{rows}}" as="p" hint-placeholder-count="6">
+<div class="item">
+<sc-if value="{{p.start}}" hint-placeholder-val="{{false}}"><div class="day">{{p.day}}</div></sc-if>
+<div class="{{p.card}}" style="--tone:{{p.tone}}">
+<span class="ripple"></span>
+<button class="row" aria-expanded="{{p.open}}" onClick="{{p.toggle}}">
+<span class="avatar"><img src="{{p.photo}}" alt="{{p.name}}"><sc-if hint-placeholder-val="{{ false }}" value="{{p.unread}}"><span class="dot"></span></sc-if></span>
+<span class="identity"><span class="name"><strong>{{p.name}}</strong><sc-if value="{{p.blue}}" hint-placeholder-val="{{false}}"><svg class="badge" width="16" height="16" viewBox="0 0 24 24" aria-label="蓝 V"><circle cx="12" cy="12" r="11" fill="currentColor"/><path d="m7 12 3.5 3.5 6.5-7" stroke="white" stroke-width="2.7" fill="none"/></svg></sc-if></span><small>@{{p.id}}</small></span>
+<span class="when end">{{p.stamp}}<small>{{p.source}}</small></span>
+<svg class="chev" width="8" height="14" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M1 1l6 6-6 6"/></svg>
+</button>
+<div class="{{p.drawer}}" aria-hidden="{{!p.open}}"><section class="detail"><div class="line">关注关系<b>{{p.relation}}</b></div><small>{{p.note}}</small></section></div>
+</div>
+</div>
+</sc-for>
+</div>
+<sc-if hint-placeholder-val="{{ false }}" value="{{empty}}"><div class="empty">没有匹配的记录<button class="link" onClick="{{reset}}">查看全部粉丝</button></div></sc-if>
+<footer>示例数据 · 仅显示本机记录</footer>
+</main>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":760}}'>
+class Component extends DCLogic {
+ state={tab:0,query:'',opened:null,unread:['lin','mori','xi']};
+ renderVals(){
+  const people=[
+   ['林遇','lin',true,'今天 18:42',true,'互相关注','/_blob/d8dab29a5736d5c2b0084d720d3db02c'],
+   ['Mori Studio','mori',false,'今天 16:08',false,'未回关','/_blob/a634d4f02fe5b77804943c1d74b8d70e'],
+   ['阿溪','xi',false,'今天 11:25',true,'未回关','/_blob/f07b84f12ef125cbb837a7bd64da4019'],
+   ['Noah Park','noah',true,'昨天 22:03',true,'互相关注','/_blob/6cff624a3918ef93fa859e2c4cdb4634'],
+   ['周小野','wildzhou',false,'昨天 13:20',false,'关系未知','/_blob/9aac54d62e727561f6958213b8a36492'],
+   ['June','june',false,'昨天 09:17',true,'未回关','/_blob/ee794ad2b1016f820a8dffbfe5602d0e']
+  ];
+  const {tab,query,opened,unread}=this.state;
+  const matches=(p,i)=>i===0||p[2]===(i===1);
+  const tabs=['全部','蓝 V','非蓝 V'].map((title,i)=>({
+   label:title+'  '+people.filter(p=>matches(p,i)).length,active:i===tab,style:i===tab?'active':'',
+   select:()=>this.setState({tab:i,opened:null})
+  }));
+  const tones=['#b8d7ff','#fcd2ad','#d7c9fc','#b0ebda','#ffbdca','#fae4a1'];
+  const rows=people.filter(p=>matches(p,tab)&&(p[0]+' @'+p[1]).toLowerCase().includes(query.trim().toLowerCase()))
+   .map(([name,id,blue,time,known,relation,photo])=>({
+    name,id,blue,time,relation,photo,tone:tones[people.findIndex(p=>p[1]===id)],day:time.slice(0,2),unread:unread.includes(id),open:opened===id,
+    source:known?'关注时间':'首次发现',
+    note:known?'记录来自 X 的关注通知。':'记录来自粉丝页，实际关注时间未知。',
+    toggle:()=>this.setState({opened:opened===id?null:id,unread:unread.filter(x=>x!==id)})
+   }));
+  const layout=this.props.layout || "wallet";
+  rows.forEach((p,i)=>{
+   p.start=p.day!==rows[i-1]?.day;
+   p.card='card'+(p.start?' first':'')+(p.day!==rows[i+1]?.day?' last':'');
+   p.drawer=p.open?'drawer reveal':'drawer';
+   p.stamp=layout==='contacts'?p.time.slice(3):p.time;
+  });
+  return {layout,showHeader:layout==='wallet',pending:unread.length+' 未读',offset:tab*100,tabs,query,rows,empty:!rows.length,unread:unread.length,
+   mark:()=>this.setState({unread:[]}),
+   reset:()=>this.setState({tab:0,query:'',opened:null}),
+   search:e=>this.setState({query:e.target.value,opened:null})};
+ }
+}
+</script>
+</body>
+</html>

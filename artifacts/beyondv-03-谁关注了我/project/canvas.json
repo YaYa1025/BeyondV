@@ -1,0 +1,105 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-17T15:13:25.697Z"
+  },
+  "title": "BeyondV 03 · 谁关注了我",
+  "launch": {
+    "view": "focused",
+    "file": "Wallet.dc.html"
+  },
+  "pages": [
+    {
+      "id": "wallet",
+      "name": "B · 卡包原型"
+    },
+    {
+      "id": "choices",
+      "name": "初稿对照"
+    }
+  ],
+  "boards": {
+    "Grid.dc.html": {
+      "h": 760,
+      "y": 0,
+      "is_interactive": true,
+      "x": 940,
+      "w": 390,
+      "title": "C · 玻璃空间",
+      "radius": 32,
+      "page": "choices"
+    },
+    "Main.dc.html": {
+      "h": 760,
+      "y": 0,
+      "is_interactive": true,
+      "x": 0,
+      "w": 390,
+      "title": "A · 分组通讯录",
+      "radius": 32,
+      "page": "choices"
+    },
+    "Roster.dc.html": {
+      "h": 760,
+      "y": 0,
+      "is_interactive": true,
+      "x": 470,
+      "w": 390,
+      "title": "B · 叠放卡包",
+      "radius": 32,
+      "page": "choices"
+    },
+    "Wallet.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 390,
+      "h": 834,
+      "page": "wallet",
+      "title": "BeyondV · 四页交互",
+      "radius": 32,
+      "is_interactive": true
+    },
+    "Rank.dc.html": {
+      "x": 470,
+      "y": 0,
+      "w": 390,
+      "h": 760,
+      "page": "wallet",
+      "title": "榜单 · 帖子与作者",
+      "radius": 32,
+      "is_interactive": true
+    },
+    "Compare.dc.html": {
+      "x": 940,
+      "y": 0,
+      "w": 390,
+      "h": 760,
+      "page": "wallet",
+      "title": "蓝 V 对比",
+      "radius": 32,
+      "is_interactive": true
+    },
+    "Settings.dc.html": {
+      "x": 1410,
+      "y": 0,
+      "w": 390,
+      "h": 760,
+      "page": "wallet",
+      "title": "设置",
+      "radius": 32,
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Roster.dc.html",
+    "Grid.dc.html",
+    "Wallet.dc.html",
+    "Rank.dc.html",
+    "Compare.dc.html",
+    "Settings.dc.html"
+  ],
+  "notes": {},
+  "designSystems": []
+}

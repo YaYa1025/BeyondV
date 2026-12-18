@@ -1,0 +1,23 @@
+{
+  "at": "2026-12-17T16:03:03.461Z",
+  "client": "3f680568e94dfcea",
+  "context": {
+    "mode": "focused",
+    "page": "wallet",
+    "visibleArtboards": [
+      "Wallet.dc.html"
+    ],
+    "selectedArtboards": [],
+    "pageNumber": 1,
+    "framesInView": {
+      "x": 0,
+      "y": 0,
+      "w": 390,
+      "h": 834
+    },
+    "dirty": false,
+    "selected": [],
+    "pageName": "B · 卡包原型",
+    "edits": 0
+  }
+}

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>BeyondV · 粉丝侧栏</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+*{box-sizing:border-box}
+body{margin:0}
+main{--fg:#101825;--muted:#637084;--accent:#1265eb;--line:#e8ecf1;--well:#f3f6fa;--paper:white;--tint:#eef5ff;background:var(--paper);color:var(--fg);width:390px;height:760px;overflow:auto;scrollbar-width:thin;padding:0 19px;font:14px/1.45 "Segoe UI","Microsoft YaHei",sans-serif}
+header,.line,label,.row,nav,.name{display:flex;align-items:center;gap:8px}
+header{height:59px;font-size:18px;letter-spacing:-.5px;font-weight:700}
+small,footer,.meta,.day{font-size:12px;color:var(--muted);letter-spacing:0;font-weight:400}
+.end{margin-left:auto}
+button,input{font:inherit;background:none;border:0;color:inherit;padding:0}
+button{cursor:pointer;transition:background .2s,transform .2s,color .2s}
+button:active{transform:scale(.97)}
+h1{font-size:24px;letter-spacing:-1px;margin:0}
+.line{margin:9px 0 16px}
+.count{background:var(--tint);color:var(--accent);font-size:12px;padding:3px 8px;border-radius:12px;font-weight:600}
+.link{font-size:13px;color:var(--accent)}
+.link:hover{text-decoration:underline}
+.link:disabled{color:var(--muted);cursor:default;text-decoration:none}
+label{background:var(--well);border-radius:11px;height:40px;padding:0 13px;color:var(--muted)}
+label:focus-within{box-shadow:0 0 0 2px var(--accent)}
+input{outline:none;flex:1;min-width:0;color:var(--fg)}
+input::placeholder{color:var(--muted)}
+nav{margin:14px 0 9px;gap:5px}
+nav button{font-size:13px;font-weight:600;padding:7px 14px;border-radius:20px;color:var(--muted)}
+nav button:hover,.row:hover{background:var(--well)}
+nav button.active{background:var(--fg);color:var(--paper)}
+.row{position:relative;width:100%;min-height:78px;gap:12px;text-align:left;padding:8px 3px}
+.list .item{border-bottom:1px solid var(--line)}
+.avatar{width:46px;height:46px;position:relative;flex-shrink:0}
+img{width:100%;height:100%;border-radius:50%;display:block;object-fit:cover}
+.dot{position:absolute;top:0;right:0;background:var(--accent);width:12px;height:12px;border:2px solid var(--paper);border-radius:50%}
+.name{font-size:15px;gap:4px}
+.identity small{display:block;margin-top:3px}
+.time{text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+.meta{display:block;margin-top:4px}
+.badge{color:#2389ff}
+.day,.clock,.grid .identity small,.grid .relation,.timeline .time,.list .source,.grid .source{display:none}
+.detail{padding:13px;background:var(--tint);font-size:13px;border-radius:10px;animation:enter .22s ease-out;margin-bottom:6px}
+.detail .line{justify-content:space-between;margin:0 0 4px}
+footer{text-align:center;padding:13px 0}
+.empty{text-align:center;padding:60px 0}
+.empty button{display:block;margin:12px auto}
+.timeline{--fg:#f7faff;--paper:#11151e;--well:#202735;--line:#344054;--accent:#72ddcf;--muted:#a7b3c6;--tint:#183635}
+.timeline header{border-bottom:1px solid var(--line)}
+.timeline .line{margin:15px 0}
+.timeline nav{background:var(--well);border-radius:10px;padding:3px}
+.timeline nav button{flex:1;border-radius:8px}
+.timeline nav button.active{background:#384457;color:white}
+.timeline .day{display:flex;align-items:center;gap:15px;color:var(--accent);font-weight:600;margin:14px 0 4px}
+.day:after{content:"";height:1px;background:var(--line);flex:1}
+.timeline .row{min-height:67px;gap:14px}
+.timeline .clock{display:block;font:13px Consolas,monospace;color:var(--muted);width:43px}
+.timeline .avatar{width:38px;height:38px}
+.timeline .avatar:before{content:"";position:absolute;height:29px;width:1px;top:-29px;left:18px;background:var(--line)}
+.timeline .day+.row .avatar:before{display:none}
+.timeline .source{margin-left:auto;font-size:12px;color:var(--muted)}
+.timeline .detail .line{margin:0 0 5px}
+.grid{--paper:#eff4ef;--fg:#182f2b;--muted:#526861;--accent:#08745e;--well:white;--tint:#d8ede4}
+.grid h1{font:700 25px "SimSun",serif}
+.grid label{border-radius:24px}
+.grid nav{justify-content:center;margin:11px 0}
+.grid .people{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.grid .item{background:white;border-radius:18px;overflow:hidden}
+.grid .row{padding:13px 0;flex-direction:column;text-align:center;gap:5px}
+.grid .row:hover{background:#e2efe7}
+.grid .avatar{width:72px;height:72px}
+.grid .dot{border-color:white;right:3px;top:3px;width:14px;height:14px}
+.grid .time{margin:0;color:var(--muted)}
+.grid .detail{margin:0;border-radius:0;padding:10px}
+.grid .detail .line{display:block}
+.grid .detail b{display:block}
+@keyframes enter{from{opacity:0;transform:translateY(-5px)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</helmet>
+<main class="{{layout}}">
+<header><svg width="27" height="27" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#101622"/><path fill="white" d="M6 7H12L17 19L22 7H28L19 26H14Z"/><path d="M21 7H28L25 13H18Z" fill="#3888ff"/></svg><strong>BeyondV</strong><small class="end">@studio · 示例数据</small></header>
+<div class="line"><h1>谁关注了我</h1><span class="count">{{unread}} 未读</span><button class="link end" disabled="{{unread === 0}}" onClick="{{mark}}">全部已读</button></div>
+<label><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg><input aria-label="搜索粉丝" placeholder="搜索昵称或 @账号" value="{{query}}" onChange="{{search}}"></label>
+<nav><sc-for list="{{tabs}}" as="t" hint-placeholder-count="3"><button class="{{t.style}}" aria-pressed="{{t.active}}" onClick="{{t.select}}">{{t.label}}</button></sc-for></nav>
+<div class="people">
+<sc-for list="{{rows}}" as="p" hint-placeholder-count="6">
+<div class="item">
+<sc-if value="{{p.start}}" hint-placeholder-val="{{false}}"><div class="day">{{p.day}}</div></sc-if>
+<button class="row" aria-expanded="{{p.open}}" onClick="{{p.toggle}}">
+<span class="clock">{{p.clock}}</span>
+<span class="avatar"><img src="{{p.photo}}" alt="{{p.name}}"><sc-if hint-placeholder-val="{{ false }}" value="{{p.unread}}"><span class="dot"></span></sc-if></span>
+<span class="identity"><span class="name"><strong>{{p.name}}</strong><sc-if value="{{p.blue}}" hint-placeholder-val="{{false}}"><svg class="badge" width="16" height="16" viewBox="0 0 24 24" aria-label="蓝 V"><circle cx="12" cy="12" r="11" fill="currentColor"/><path d="m7 12 3.5 3.5 6.5-7" stroke="white" stroke-width="2.7" fill="none"/></svg></sc-if></span><small>@{{p.id}}</small></span>
+<span class="time end">{{p.time}} · {{p.short}}<span class="meta relation">{{p.relation}}</span></span>
+<span class="source">{{p.source}}</span>
+</button>
+<sc-if hint-placeholder-val="{{ false }}" value="{{p.open}}"><section class="detail"><small>@{{p.id}}</small><div class="line"><b>{{p.source}}</b>{{p.full}}</div><div class="line">关注关系<span>{{p.relation}}</span></div><small>{{p.note}}</small></section></sc-if>
+</div>
+</sc-for>
+</div>
+<sc-if hint-placeholder-val="{{ false }}" value="{{empty}}"><div class="empty">没有匹配的记录<button class="link" onClick="{{reset}}">查看全部粉丝</button></div></sc-if>
+<footer>关注时间来自通知，首次发现仅代表本机首次看到。</footer>
+</main>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":760}}'>
+class Component extends DCLogic {
+ state={tab:0,query:'',opened:null,unread:['lin','mori','xi']};
+ renderVals(){
+  const people=[
+   ['林遇','lin',true,'今天 18:42',true,'互相关注','/_blob/d8dab29a5736d5c2b0084d720d3db02c'],
+   ['Mori Studio','mori',false,'今天 16:08',false,'未回关','/_blob/a634d4f02fe5b77804943c1d74b8d70e'],
+   ['阿溪','xi',false,'今天 11:25',true,'未回关','/_blob/f07b84f12ef125cbb837a7bd64da4019'],
+   ['Noah Park','noah',true,'昨天 22:03',true,'互相关注','/_blob/6cff624a3918ef93fa859e2c4cdb4634'],
+   ['周小野','wildzhou',false,'昨天 13:20',false,'关系未知','/_blob/9aac54d62e727561f6958213b8a36492'],
+   ['June','june',false,'昨天 09:17',true,'未回关','/_blob/ee794ad2b1016f820a8dffbfe5602d0e']
+  ];
+  const {tab,query,opened,unread}=this.state;
+  const matches=(p,i)=>i===0||p[2]===(i===1);
+  const tabs=['全部','蓝 V','非蓝 V'].map((title,i)=>({
+   label:title+'  '+people.filter(p=>matches(p,i)).length,active:i===tab,style:i===tab?'active':'',
+   select:()=>this.setState({tab:i,opened:null})
+  }));
+  const rows=people.filter(p=>matches(p,tab)&&(p[0]+' @'+p[1]).toLowerCase().includes(query.trim().toLowerCase()))
+   .map(([name,id,blue,time,known,relation,photo])=>({
+    name,id,blue,time,relation,photo,short:known?"关注":"发现",clock:time.slice(3),day:time.slice(0,2),unread:unread.includes(id),open:opened===id,
+    source:known?'关注时间':'首次发现',full:time,
+    note:known?'记录来自 X 的关注通知。':'记录来自粉丝页，实际关注时间未知。',
+    toggle:()=>this.setState({opened:opened===id?null:id,unread:unread.filter(x=>x!==id)})
+   }));
+  const layout=this.props.layout || "timeline";
+  rows.forEach((p,i)=>p.start=layout==="timeline" && p.day!==rows[i-1]?.day);
+  return {layout,tabs,query,rows,empty:!rows.length,unread:unread.length,
+   mark:()=>this.setState({unread:[]}),
+   reset:()=>this.setState({tab:0,query:'',opened:null}),
+   search:e=>this.setState({query:e.target.value,opened:null})};
+ }
+}
+</script>
+</body>
+</html>

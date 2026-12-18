@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>今日榜单</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+@scope (.Rank) {
+*{box-sizing:border-box}
+body{margin:0}
+button,input{color:inherit;background:none;font:inherit;border:none;padding:0}
+button{cursor:pointer;transition:background .2s,transform .22s}
+button:active{transform:scale(.975)}
+button:focus-visible,input:focus-visible{outline:2px solid #008aff;outline-offset:-2px}
+main{height:760px;width:390px;overflow:auto;scrollbar-width:none;padding:0 16px 22px;border-radius:32px;background:#101013;color:white;font:14px/1.45 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header,.line,.title,.seg{display:flex;align-items:center;gap:8px}
+header{height:56px;margin:0 6px;font-size:16px;letter-spacing:-.4px}
+small,footer{color:#b7b7c1;font-size:12px;letter-spacing:0}
+.end{margin-left:auto}
+.title{margin:4px 6px 15px}
+h1{margin:0;font-size:29px;letter-spacing:-1px}
+h2{font-size:16px;margin:0}
+.seg{padding:3px;border-radius:22px;background:#29292e;gap:0;margin-bottom:20px}
+.seg button{flex:1;font-size:13px;line-height:32px;border-radius:20px}
+.seg button:hover{background:#38383d}
+.seg button.active{background:#55555b;font-weight:600}
+.card{position:relative;border-radius:25px;padding:18px;color:#141727;overflow:hidden;box-shadow:inset 0 1px #ffffff65,0 -4px 12px #0001}
+.card small{color:#384056}
+.card:before{content:"";position:absolute;right:-72px;top:-95px;width:226px;height:226px;background:repeating-radial-gradient(ellipse,transparent 0 5px,#ffffff33 6px 6.8px);border-radius:50%;pointer-events:none}
+.card>*{position:relative}
+footer{padding:15px 6px 0;text-align:center}
+.link{color:#70baff}
+.link:hover{text-decoration:underline}
+.post{margin-bottom:-22px;padding:0 0 23px}
+.post:last-child{margin-bottom:0;padding-bottom:0}
+.open{padding:15px 17px;width:100%;text-align:left;display:block}
+.open:hover{background:#ffffff25}
+img{width:38px;height:38px;border-radius:50%;object-fit:cover}
+.number{font-size:14px;font-weight:700;width:22px;opacity:.65}
+.metric{font-size:21px;letter-spacing:-.7px;font-weight:700}
+.caption{margin:9px 0 0;display:block;font-weight:500}
+.info{padding:0 18px 16px;animation:rise .25s ease}
+@keyframes rise{from{transform:translateY(-6px);opacity:0}}
+.stats{display:flex;justify-content:space-between;padding:12px 0;border-top:1px solid #0002}
+.stats b{display:block}
+.author{background:#14172712;padding:8px 14px;border-radius:18px;font-size:13px}
+.author:hover{background:#14172722}
+.bio{margin:9px 0 0}
+.seg{margin-bottom:11px}
+.hint{display:block;margin:0 6px 12px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+}
+</style>
+</helmet>
+<div class="Rank"><main>\n<header><svg width="23" height="23" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#101622"/><path fill="white" d="M6 7H12L17 19L22 7H28L19 26H14Z"/><path d="M21 7H28L25 13H18Z" fill="#3888ff"/></svg><strong>BeyondV</strong><small class="end">@studio · 示例数据</small></header>\n<div class="title"><h1>今日榜单</h1><small class="end">{{modeLabel}}</small></div>
+<div class="seg"><sc-for list="{{kinds}}" as="k" hint-placeholder-count="4"><button class="{{k.style}}" onClick="{{k.go}}">{{k.label}}</button></sc-for></div>
+<small class="hint">{{hint}}</small>
+<sc-for list="{{posts}}" as="p" hint-placeholder-count="6">
+<article class="card post" style="background:{{p.tone}}">
+<button class="open" aria-expanded="{{p.active}}" onClick="{{p.open}}">
+<span class="line"><span class="number">{{p.rank}}</span><img src="{{p.photo}}" alt="{{p.name}}"><b>{{p.name}}</b><span class="metric end">{{p.value}}</span></span>
+<span class="caption">{{p.title}}</span>
+</button>
+<sc-if value="{{p.active}}" hint-placeholder-val="{{false}}">
+<div class="info">
+<div class="stats"><small>总浏览量<b>{{p.views}}</b></small><small>最近增长<b>+{{p.growth}}</b></small><small>流量倍数<b>{{p.mult}}×</b></small><small>潜力分<b>{{p.score}}</b></small></div>
+<button class="author" onClick="{{toggle}}">{{p.label}}</button>
+<sc-if value="{{bio}}" hint-placeholder-val="{{false}}"><div class="bio">@{{p.id}} · {{p.fans}} 粉丝 · {{p.group}}</div></sc-if>
+</div>
+</sc-if>
+</article>
+</sc-for>
+<footer>今日已看 6 帖 · 已知 6 位作者的粉丝数</footer>\n</main></div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"mode":{"editor":null},"$preview":{"width":390,"height":760}}'>
+class Component extends DCLogic {
+ state={kind:0,selected:null,bio:false};
+ renderVals(){
+  const {kind,selected,bio}=this.state,mode=Number(this.props.mode??0);
+  const data=[
+   ['林遇','lin','把一周的设计灵感装进一个文件夹',12800,72000,1800,[94,89,86]],
+   ['Mori Studio','mori','工作台改造，留下每天都用的三样东西',9300,45000,900,[90,80,97]],
+   ['阿溪','xi','用三盏灯拍出窗边的自然光',6200,36000,1200,[86,76,81]],
+   ['Noah Park','noah','从草图到动效，我的第一支产品短片',7900,108000,12000,[81,96,60]],
+   ['周小野','wildzhou','这次旅行只带了一支定焦镜头',3500,24000,600,[77,71,83]],
+   ['June','june','我给写作软件做了一个专注模式',1900,15000,3000,[68,61,52]]
+  ];
+  const photos=["/_blob/d8dab29a5736d5c2b0084d720d3db02c","/_blob/a634d4f02fe5b77804943c1d74b8d70e","/_blob/f07b84f12ef125cbb837a7bd64da4019","/_blob/6cff624a3918ef93fa859e2c4cdb4634","/_blob/9aac54d62e727561f6958213b8a36492","/_blob/ee794ad2b1016f820a8dffbfe5602d0e"];
+  const tones=['#b8d7ff','#fcd2ad','#d7c9fc','#b0ebda','#ffbdca','#fae4a1'];
+  const kinds=['最近增长','总浏览量','流量倍数','潜力分'].map((label,i)=>({label,style:i===kind?'active':'',go:()=>this.setState({kind:i,selected:null,bio:false})}));
+  const posts=data.map(([name,id,title,growth,views,fans,scores],i)=>{
+   const mult=views/fans,score=scores[mode],active=id===selected;
+   const n=[growth,views,mult,score][kind];
+   return {name,id,title,growth,views,fans,mult,score,active,n,photo:photos[i],group:i===0||i===3?'蓝 V':'无标记',
+    label:bio?'收起账号概览':'查看账号概览',value:(kind===0?'+':'')+n.toLocaleString('en-US')+['','','×',' 分'][kind],
+    open:()=>this.setState({selected:active?null:id,bio:false})};
+  }).filter(p=>kind!==3||mode!==2||p.fans<5000).sort((a,b)=>b.n-a.n);
+  posts.forEach((p,i)=>{p.rank=String(i+1).padStart(2,'0');p.tone=tones[i]});
+  return {kinds,posts,bio,modeLabel:['提前发现','已验证表现','低粉高流量'][mode],
+   hint:['近一小时新增浏览量','按累计浏览量排序','浏览量 ÷ 作者粉丝数','当前评分模式下的示例分数'][kind],
+   toggle:()=>this.setState({bio:!bio})};
+ }
+}
+</script>
+</body>
+</html>
