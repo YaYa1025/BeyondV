@@ -117,3 +117,10 @@
 - 六套标签主题只在原页 chips 上生效（chips.css 的 `.bv-tags.skin`），设置页预览与真实 chips 共用 class；新增主题时两处要同步。浏览量位置只影响原页增强，不影响侧栏榜单。
 - 帖子详情改为绝对定位浮层，展开时不再把后续帖子挤走；固定高度卡片里不要再插展开块。互动统计口径按「本机已看到的原帖和一级回复」限定，父帖本身是回复时不计数，文案已与实现一致。
 - 0.1.2 ZIP SHA-256 为 d0bbb0d80e3c5a72692169badb1010326ca66863b54da94676ed736a4f4b7b59。28 项单测、类型、构建、审计和解压版两套离线回归通过。未在真实 X 验证总数解析和主题观感。
+
+## 2026-12-18 · GitHub 同步
+
+- 仓库为私有 `https://github.com/YaYa1025/BeyondV`，默认分支 `main`。本目录已 `git init`，提交包含 178 个文件；`extension/node_modules`、`.wxt` 和 `.output` 下解压目录按既有 `.gitignore` 排除，只强制加入六个 `BeyondV-*-local.zip`，使 `docs/验收标准.md` 的本地包链接可用。
+- 这台电脑的 `gh` 同时保存了两个账号。`tioxcgkj125-byte` 的令牌已失效，不是提交用的账号；当前活动账号是 `YaYa1025`。本仓库提交身份设为 `YaYa1025 <365088769+YaYa1025@users.noreply.github.com>`（局部配置，不改全局 `user.name`）。
+- `gh` CLI 需要显式 `HTTPS_PROXY=http://127.0.0.1:7890`（git 的代理配置对 gh 不生效）；经代理时 GraphQL 和个别 REST 请求偶发 EOF，重试或改用 git 命令 / REST 接口。`git ls-remote` 与 `git push` 正常。
+- 以后更新：改完代码 → 重新构建并跑回归 → 需要时用 `git add -f extension/.output/<zip>` → `git commit` → `git push`。
