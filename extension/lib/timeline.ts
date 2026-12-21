@@ -1,6 +1,7 @@
-import { domObservation, metricFromLabels, parseCompactNumber } from './parse';
-import { badge } from './badge';
-import { profilePhoto } from './followers';
+import { domObservation, metricFromLabels, parseCompactNumber } from './parse.ts';
+import { badge } from './badge.ts';
+import { profilePhoto } from './followers.ts';
+import { askReader } from './reader-channel.ts';
 
 export const postSelector = 'article:not([data-testid="twitterArticleReadView"]), [data-testid="tweet"], div[role="article"]';
 const quoteSelector = 'div[role="link"], [data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]';
@@ -50,32 +51,29 @@ function numeric(value: unknown) {
   return typeof value==='number' && Number.isSafeInteger(value) && value>=0 ? value : null;
 }
 
-function pageCounts(post: Post, group?: Element): Counts {
-  const counts: Counts = {views:null,followers:null};
-  function receive(event: Event) {
-    const data = (event as CustomEvent).detail;
-    if (typeof data!=='string' || data.length>256) return;
-    let parsed;
-    try { parsed = JSON.parse(data); } catch { return; }
+async function pageCounts(post: Post, group?: Element): Promise<Counts & {authorId?: string}> {
+  const counts: Counts & {authorId?: string} = {views:null,followers:null};
+  const like=[...post.article.querySelectorAll('[data-engagement-action="like"],[data-testid="like"],[data-testid="unlike"]')].find(el=>own(post.article,el));
+  for (const node of [group,post.article,like]) {
+    if (!node) continue;
+    const parsed = await askReader<{id?:unknown;name?:unknown;userId?:unknown;parentId?:unknown;views?:unknown;followers?:unknown}>(
+      'read-counts', 'counts', node, {}, 1700,
+    );
     if (parsed?.id!==post.postId || typeof parsed.name!=='string' ||
-        parsed.name.toLowerCase()!==post.username.toLowerCase()) return;
+        parsed.name.toLowerCase()!==post.username.toLowerCase()) continue;
     if(typeof parsed.parentId==='string' && /^\d{1,20}$/.test(parsed.parentId) && parsed.parentId!==post.postId)
-      counts.parentId=parsed.parentId;
+      counts.parentId??=parsed.parentId;
+    if(typeof parsed.userId==='string' && /^[1-9]\d{0,19}$/.test(parsed.userId))
+      counts.authorId??=parsed.userId;
     counts.views ??= numeric(parsed.views);
     counts.followers ??= numeric(parsed.followers);
-  }
-  for (const node of [group,post.article]) {
-    if (!node) continue;
-    node.addEventListener('beyondv:counts',receive);
-    try { node.dispatchEvent(new Event('beyondv:read-counts')); }
-    finally { node.removeEventListener('beyondv:counts',receive); }
     if (counts.views!==null && counts.followers!==null) break;
   }
   return counts;
 }
 
 function visibleViews(article: Element, postId: string) {
-  for (const node of article.querySelectorAll('a[href*="/analytics"], [data-engagement-action="generic"] button')) {
+  for (const node of article.querySelectorAll('a[href*="/analytics"], [data-engagement-action="generic"] button, [data-engagement-action="views"] button, button[data-engagement-action="views"]')) {
     if (!own(article,node)) continue;
     if (node instanceof HTMLAnchorElement) {
       if (node.origin!==location.origin || !node.pathname.endsWith('/status/'+postId+'/analytics')) continue;
@@ -86,22 +84,26 @@ function visibleViews(article: Element, postId: string) {
   return null;
 }
 
-export function readPost(post: Post, page: string, sampledAt: string) {
+export async function readPost(post: Post, page: string, sampledAt: string) {
   const {article,username,postId,createdAt,author} = post;
   const group = [...article.querySelectorAll('[role="group"]')].find(el=>own(article,el));
   const labels = [...article.querySelectorAll('[aria-label]')]
     .filter(el=>own(article,el))
     .flatMap(el=>(el.getAttribute('aria-label') ?? '').split(/,\s+|[，、]/));
-  const counts = pageCounts(post,group);
+  const counts = await pageCounts(post,group);
   const views = counts.views ?? metricFromLabels(labels,'views') ?? visibleViews(article,postId);
   if (views===null) return null;
   const row = domObservation({username,postId,views,createdAt,verified:false,
     likes:metricFromLabels(labels,'likes'),replies:metricFromLabels(labels,'replies'),
     retweets:metricFromLabels(labels,'reposts')},page,sampledAt);
   if(counts.parentId) row.parentId=counts.parentId;
-  row.authorId = username.toLowerCase();
+  row.authorId = counts.authorId ?? username.toLowerCase();
+  const text=[...article.querySelectorAll('[data-testid=tweetText],[data-slot=tweet-text]')].find(el=>
+    el.closest(postSelector)===article && !el.closest('[data-testid=quoteTweet],[data-slot=embedded-tweet-frame]'));
+  if(text) row.excerpt=text.textContent.trim().slice(0,180);
   const photo=profilePhoto([...article.querySelectorAll<HTMLAnchorElement>('a[href]:has(img)')].filter(a=>
-    own(article,a) && a.origin===location.origin && a.pathname.replace(/\/$/,'').toLowerCase()==='/'+row.authorId));
+    own(article,a) && a.origin===location.origin &&
+    a.pathname.replace(/\/$/,'').toLowerCase()==='/'+username.toLowerCase()));
   if(photo) row.avatar=photo;
   row.verifiedType = badge(author);
   row.seenAt = sampledAt;

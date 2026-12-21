@@ -1,12 +1,15 @@
+import {supported,panel,profileHandle} from '../lib/access';
 import '../lib/x-bridge.css';
 import {overlay} from '../lib/overlay';
 import {preferences} from '../lib/preferences';
-import {cells,context,readPerson,type Person} from '../lib/followers';
+import {officialAvatar,cells,context,readPerson,type Person} from '../lib/followers';
 import { parseCompactNumber, sourceFromUrl } from '../lib/parse';
 import { locatePost, postSelector, readPost } from '../lib/timeline';
 import type { Observation } from '../lib/metrics';
+import { parseHomeTimeline, type ProfileActionResult, type ProfileSummary, type ScanResult } from '../lib/x-api';
+import { askReader, connectReader, onReaderEvent, requestReader, sendReaderCommand } from '../lib/reader-channel';
 
-function identity() {
+function identity(document:Document=window.document) {
   // Only viewer navigation is authoritative. Never infer identity from the open profile or posts.
   const handles = new Set<string>();
   const content = 'main, [role="main"], article, [role="article"], [data-testid="tweet"]';
@@ -23,7 +26,7 @@ function identity() {
         !/^(profile|my profile|个人资料|个人主页|我的个人资料|個人資料|個人檔案)$/i.test(label)) continue;
     if (link.origin !== location.origin) continue;
     const name = link.pathname.match(/^\/(\w{1,15})\/?$/)?.[1]?.toLowerCase();
-    if (name && !/^(home|i|explore|settings|notifications|messages|search|compose|login|logout|account)$/.test(name)) handles.add(name);
+    if (name && profileHandle(name)) handles.add(name);
   }
   for (const menu of document.querySelectorAll<HTMLElement>('[data-testid="SideNav_AccountSwitcher_Button"]')) {
     if (menu.closest('[hidden],[aria-hidden="true"]') || menu.closest(content)) continue;
@@ -37,6 +40,41 @@ function identity() {
     }
   }
   return { account: handles.size === 1 ? [...handles][0]! : null, conflict: handles.size > 1 };
+}
+
+let lastMenuPhoto:{account:string;url:string}|undefined;
+// A collapsed X navigation rail has an avatar but no visible handle.
+// Identity is still determined solely by identity(), never by an image.
+function ownerProfile(account:string){
+  const blocked='main,[role="main"],article,[role="article"],[data-testid="tweet"],[hidden],[aria-hidden="true"]';
+  const menus=document.querySelectorAll<HTMLElement>('[data-testid="SideNav_AccountSwitcher_Button"]');
+  for(const menu of menus){
+    if(menu.closest(blocked)||!menu.getClientRects().length) continue;
+    const lines=menu.innerText.split('\n').map(line=>line.trim());
+    const handle=lines.find(line=>/^@\w{1,15}$/.test(line));
+    if(handle&&handle.toLowerCase()!=='@'+account) continue;
+    const avatarBox=menu.querySelector<HTMLElement>('[data-testid^="UserAvatar-Container-"]');
+    if(avatarBox&&avatarBox.dataset.testid?.toLowerCase()!=='useravatar-container-'+account) continue;
+    const root=avatarBox??menu;
+    const urls=[...root.querySelectorAll('img')].map(img=>officialAvatar(img.currentSrc)||officialAvatar(img.src));
+    for(const node of [root,...root.querySelectorAll<HTMLElement>('[style*="background-image"]')]){
+      const url=node.style.backgroundImage.match(/^url\(["']?([^"')]+)["']?\)$/)?.[1];
+      if(url) urls.push(officialAvatar(url));
+    }
+    const ownerAvatar=urls.find(Boolean);
+    if(!ownerAvatar) continue;
+    // During a switch the link and unlabelled photo may change in either order.
+    // Wait for both, unless the menu explicitly confirms a new photo for this user.
+    if(lastMenuPhoto){
+      const sameUser=lastMenuPhoto.account===account;
+      const samePhoto=lastMenuPhoto.url===ownerAvatar;
+      if(!sameUser&&samePhoto) continue;
+      if(sameUser&&!samePhoto&&!handle&&!avatarBox) continue;
+    }
+    lastMenuPhoto={account,url:ownerAvatar};
+    return {ownerAvatar,ownerName:handle&&lines[0]!==handle?lines[0]?.slice(0,100):''};
+  }
+  return {};
 }
 
 function source() {
@@ -71,118 +109,52 @@ function visible(el: Element) {
   return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && height >= Math.min(innerHeight,r.height)/2;
 }
 
-function profileButton(url:string,account:string,target:string){
-  const viewer=identity();
-  if(location.href!==url || location.pathname.toLowerCase()!=='/'+target ||
-    viewer.conflict || viewer.account!==account) return;
-  const main=document.querySelector('main,[role=main]');
-  const outside='article,aside,[data-testid=UserCell],[data-testid=UserDescription],[role=dialog],[hidden],[aria-hidden=true]';
-  const names=main?.querySelectorAll('[data-testid=UserName]');
-  if(!main||names?.length!==1) return;
-  const name=names[0]!;
-  const indicator=name.querySelector('[data-testid=userFollowIndicator]');
-  if(!indicator || indicator.closest(outside) || !indicator.getClientRects().length ||
-    ![...name.querySelectorAll('span')].some(n=>n.textContent.trim().toLowerCase()==='@'+target)) return;
-  const buttons=[...main.querySelectorAll<HTMLButtonElement>('button[data-testid]')].filter(b=>{
-    const handles=b.getAttribute('aria-label')?.match(/@\w+/g);
-    return !b.closest(outside) && b.getClientRects().length && !b.disabled && b.getAttribute('aria-disabled')!=='true' &&
-      /^\d+-(?:un)?follow$/.test(b.dataset.testid??'') && handles?.length===1 && handles[0]!.toLowerCase()==='@'+target;
-  });
-  if(buttons.length===1) return buttons[0];
+type PublicRow={id:string;authorId?:string;handle:string;badge:Observation['verifiedType'];avatar?:string;name?:string;
+  following?:boolean;fan?:boolean;zero?:boolean;restricted?:boolean;created?:string;excerpt?:string;
+  views?:number;followers?:number;likes?:number;retweets?:number;replies?:number};
+async function loadedList(node:Element|null,offset=0){
+  const result={rows:[] as PublicRow[],end:offset,more:false};
+  const root=node ?? document.querySelector(postSelector) ?? document.body;
+  if(!root) return result;
+  const data=await askReader<{rows?:unknown[];end?:unknown;more?:unknown}>('read-list','list',root,{offset},1700);
+  const end = data?.end;
+  if(!Array.isArray(data?.rows)||data.rows.length>250||typeof end!=='number'||!Number.isSafeInteger(end)||end<0||end>10000) return result;
+  result.end=end;
+  result.more=data.more===true;
+  for(const r of data.rows as Array<Record<string,unknown>>){
+    if(typeof r?.id!=='string'||!/^\d{1,20}$/.test(r.id)||typeof r.handle!=='string'||!/^\w{1,15}$/.test(r.handle)) continue;
+    if(typeof r.badge!=='string'||!['blue','none','business','government','unknown'].includes(r.badge)) continue;
+    result.rows.push(r as PublicRow);
+  }
+  return result;
 }
 
-// Wait for the native profile to settle. This path never clicks.
-function readRelation(url:string,account:string,target:string,expected?:string){
-  return new Promise<string>(resolve=>{
-    const observer=new MutationObserver(inspect);
-    const timeout=window.setTimeout(()=>finish(''),8000);
-    function finish(state:string){
-      observer.disconnect();
-      clearTimeout(timeout);
-      resolve(state);
-    }
-    function inspect(){
-      const state=profileButton(url,account,target)?.dataset.testid;
-      if(state && (!expected||state===expected)) finish(state);
-    }
-    observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
-    inspect();
-  });
-}
-
-// A hidden tab does not reliably run requestAnimationFrame or IntersectionObserver.
-function profileTotal(url:string,account:string){
-  return new Promise(resolve=>{
-    const observer=new MutationObserver(inspect);
-    const timer=window.setTimeout(()=>finish(null),6000);
-    function finish(result:unknown){observer.disconnect();clearTimeout(timer);resolve(result);}
-    function inspect(){
-      const viewer=identity();
-      if(location.href!==url || viewer.conflict || viewer.account&&viewer.account!==account) return finish(null);
-      if(viewer.account!==account || location.pathname.toLowerCase()!=='/'+account) return;
-      for(const a of document.querySelectorAll<HTMLAnchorElement>('main a[href],[role=main] a[href]')){
-        const path=a.pathname.toLowerCase().replace(/\/$/,'');
-        const totalLabel=/^[\d,.]+\s*[kmb万亿億]?\s*(followers?|粉丝|关注者)$/i.test(a.textContent.trim());
-        const isTotal=path==='/'+account+'/followers'||(path==='/'+account+'/verified_followers' && totalLabel);
-        if(a.origin!==location.origin || !isTotal ||
-           a.closest('article,aside,[role=dialog],[data-testid=UserCell],[data-testid=UserDescription]')) continue;
-        for(const label of [a.querySelector('[title]')?.getAttribute('title'),a.title,a.getAttribute('aria-label'),a.textContent]){
-          const text=label?.trim().replace(/^(?:followers|粉丝|关注者)\s*/i,'');
-          if(!text || !/^[\d,]+(?:\.\d+)?\s*[kmb万亿億]?\s*(?:followers?|粉丝|关注者)?$/i.test(text)) continue;
-          const count=parseCompactNumber(text);
-          if(count!==null) return finish({count,approx:/\d\s*[kmb万亿億]/i.test(text)});
-        }
-      }
-    }
-    observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true});
-    inspect();
-  });
-}
-
-function snapshot(url:string, account:string) {
-  return new Promise(resolve=>{
-    let settle:number;
-    const observer=new MutationObserver(inspect);
-    const deadline=window.setTimeout(()=>finish({error:'未读到粉丝卡片，保留上次记录'}),8500);
-    function finish(data:unknown) {
-      observer.disconnect();
-      clearTimeout(settle);
-      clearTimeout(deadline);
-      resolve(data);
-    }
-    let signature='';
-    function inspect() {
-      const viewer=identity();
-      if(location.href!==url || viewer.conflict || (viewer.account && viewer.account!==account))
-        return finish({error:'粉丝页账号不一致，已跳过'});
-      if(!viewer.account) {clearTimeout(settle);signature='';return;}
-      const now=Date.now();
-      const items:Person[]=[];
-      for(const cell of document.querySelectorAll(cells)) {
-        if(!visible(cell)) continue;
-        const p=readPerson(cell,'followers',now);
-        if(p && p.handle!==account) items.push(p);
-      }
-      const key=items.map(p=>p.handle+'-'+p.badge).join(',');
-      if(key===signature) return;
-      signature=key;
-      clearTimeout(settle);
-      if(items.length) settle=window.setTimeout(()=>{
-        if(location.href===url && identity().account===account) finish({items});
-        else finish({error:'粉丝页账号不一致，已跳过'});
-      },220);
-    }
-    observer.observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});
-    inspect();
-  });
+const metric=(n?:number)=>typeof n==='number' && Number.isSafeInteger(n)&&n>=0?n:null;
+async function addHome(node:Element,byPost:Map<string,Observation>,fans:Record<string,number>,source:string,sampledAt:string){
+  for(const r of (await loadedList(node)).rows){
+    const views=metric(r.views), date=Date.parse(r.created??'');
+    if(views===null||!Number.isFinite(date)||date>Date.now()) continue;
+    const authorId=r.authorId&&/^[1-9]\d{0,19}$/.test(r.authorId)?r.authorId:r.handle.toLowerCase();
+    const prior=byPost.get(r.id);
+    if(prior && prior.authorId!==authorId) continue;
+    const followers=metric(r.followers);
+    if(followers!==null) fans[authorId]=followers;
+    const excerpt=typeof r.excerpt==='string'?r.excerpt.trim().slice(0,180):'';
+    if(prior){if(excerpt) prior.excerpt=excerpt;continue;}
+    byPost.set(r.id,{postId:r.id,username:r.handle,authorId,excerpt,avatar:officialAvatar(r.avatar),verifiedType:r.badge,
+      createdAt:new Date(date).toISOString(),views,source,sampledAt,seenAt:null,followers,likes:metric(r.likes),
+      replies:metric(r.replies),retweets:metric(r.retweets),replyTotal:0,repliesRead:0,duplicateRender:false});
+  }
 }
 
 export default defineContentScript({
   matches: ['https://x.com/*', 'https://twitter.com/*'],
   world: 'ISOLATED',
-  runAt: 'document_idle',
+  runAt: 'document_start',
   main() {
+    connectReader();
     let account: string | null = null;
+    let knownAccount = '';
     let settings=preferences({});
     let saved:Observation[]=[];
     let badge=-1;
@@ -194,7 +166,7 @@ export default defineContentScript({
       await browser.storage.local.set({settings:{...preferences(data.settings),quick,...(preferences(data.settings).action==='summary'?{filtered:true}:{})}});
     });
     function showCount(count:number){
-      if(count===badge || !browser.runtime?.id) return;
+      if(!supported(location.href)||count===badge || !browser.runtime?.id) return;
       badge=count;
       void browser.runtime.sendMessage({type:'badge',count}).catch(()=>undefined);
     }
@@ -209,28 +181,21 @@ export default defineContentScript({
     let lastScan = 0;
     let summary = '';
     let failed = '';
-    let auto=true;
-    let requested='';
-    let totalRequested='';
-    let progress='';
     let previousRoute='';
-    const preview=/^#beyondv-[a-f0-9-]{36}$/.test(location.hash);
+    let scanProgress: {phase:string;count:number;total?:number}|null=null;
+    let scanGeneration=0;
+    let readerSessionRevision = 0;
+    let sessionOwner = '';
+    let sessionOwnerId = '';
+    let viewerRevision = 0;
     function notifyPanel() {
-      if(browser.runtime?.id && !document.hidden)
+      if(browser.runtime?.id && !document.hidden) {
+        viewerRevision++;
         void browser.runtime.sendMessage({type:'viewerChanged'}).catch(()=>undefined);
-    }
-    function requestFollowers(user:string) {
-      if(!auto || preview || requested===user || paused || document.hidden) return;
-      requested=user;
-      progress='正在同步粉丝首屏';
-      notifyPanel();
-      void browser.runtime.sendMessage({type:'loadFollowers',account:user}).catch(()=>null).then(message=>{
-        if(account!==user || paused || !auto) return;
-        progress=message||'未连接到扩展后台，请重载扩展后刷新 X';
-        notifyPanel();
-      });
+      }
     }
     let busy = false;
+    let scanning = false;
     let pending = false;
     let frame = 0;
     const nearby = new Set<Element>();
@@ -240,72 +205,352 @@ export default defineContentScript({
     const cellPath=()=>location.pathname.toLowerCase().replace(/\/$/,'');
     const owners = new WeakMap<Element,{user:string;postId:string}>();
     const fanOwners = new WeakMap<Element,string>();
+    let timelineReplayedFor = '';
+    let lastTimelineFingerprint = '';
+    let timelineInFlight = '';
+    const recentProfiles = new Map<string, ProfileSummary>();
+    let profileSavedKey = '';
+
+    function resetTimelineState() {
+      timelineReplayedFor = '';
+      lastTimelineFingerprint = '';
+      timelineInFlight = '';
+    }
+
+    function bindReaderTimeline(user: string) {
+      if (!user || !readerSessionRevision || sessionOwner !== user) return false;
+      sendReaderCommand('bind-timeline', {account: user, revision: readerSessionRevision});
+      return true;
+    }
+
+    function replayBoundTimeline(user: string, force = false) {
+      if (!user || !readerSessionRevision || sessionOwner !== user ||
+          paused || document.hidden) return false;
+      const key = readerSessionRevision + ':' + user;
+      if (!force && timelineReplayedFor === key) return false;
+      timelineReplayedFor = key;
+      sendReaderCommand('replay-timeline', {revision: readerSessionRevision});
+      return true;
+    }
+
+    function consumeProfile(user: string | null, profile?: ProfileSummary) {
+      if (!user || !profile || paused || profile.handle.toLowerCase() !== user) return;
+      const key = user + ':' + profile.followers;
+      if (profileSavedKey === key) return;
+      profileSavedKey = key;
+      void browser.runtime.sendMessage({
+        type: 'total',
+        account: user,
+        count: profile.followers,
+        approx: false,
+      }).then(result => {
+        if (result?.ok === true) {
+          notifyPanel();
+          return;
+        }
+        if (profileSavedKey === key) profileSavedKey = '';
+      }).catch(() => {
+        if (profileSavedKey === key) profileSavedKey = '';
+      });
+    }
+
+    function receiveProfile(profile: ProfileSummary) {
+      if (!/^\w{1,15}$/.test(profile.handle) ||
+          !Number.isSafeInteger(profile.followers) || profile.followers < 0) return;
+      const handle = profile.handle.toLowerCase();
+      recentProfiles.set(handle, {...profile, handle});
+      if (recentProfiles.size > 4) recentProfiles.delete(recentProfiles.keys().next().value!);
+      consumeProfile(account, recentProfiles.get(handle));
+    }
+
     function current() {
       const viewer = identity();
       const next = viewer.account;
       if(next || viewer.conflict) viewerSeen=true;
       if (account !== next) {
+        const identityChanged = Boolean(knownAccount && next !== knownAccount);
+        if (identityChanged) {
+          scanGeneration++;
+          scanProgress=null;
+          sendReaderCommand('stop');
+          sendReaderCommand('clear-timeline');
+          knownAccount='';
+          resetTimelineState();
+        }
         clearPage();
         saved=[];
+        resetTimelineState();
         account = next;
         if(next) {
+          if(next !== knownAccount) {
+            knownAccount = next;
+            profileSavedKey = '';
+          }
+          if (bindReaderTimeline(next)) replayBoundTimeline(next);
           const key='posts:'+next;
           void browser.storage.local.get(key).then(data=>{
             if(account===next){saved=(data[key]??[]) as Observation[];schedule();}
           });
+          consumeProfile(next, recentProfiles.get(next));
         }
         previous = '';
         lastScan = 0;
         summary = '';
         failed = '';
-        progress='';
         notifyPanel();
       }
       return viewer;
     }
-    const initiallyHidden=document.hidden;
-    let takenOver=false;
-    if(preview){
-      window.addEventListener('focus',()=>{takenOver=true;},{once:true});
-      document.addEventListener('visibilitychange',()=>{if(!document.hidden) takenOver=true;});
+    function replayTimeline(force = false) {
+      const viewer = current();
+      const user = viewer.account;
+      if (!user || viewer.conflict || paused || document.hidden) return;
+      replayBoundTimeline(user, force);
     }
-    browser.runtime.onMessage.addListener((msg,_sender,reply)=>{
-      if(preview && msg?.type==='owned') {
-        reply(location.href===msg.url);
+    function receiveTimeline(data: {url?: string; at?: number; json?: unknown; account?: string; revision?: number}) {
+      if (!data?.json || !data.at) return;
+      const receivedAt = data.at;
+      const user = current().account;
+      if (!user) return;
+      if (data.revision !== readerSessionRevision || sessionOwner !== user ||
+          typeof data.account !== 'string' || data.account.toLowerCase() !== user) {
+        resetTimelineState();
         return;
       }
-      if(preview && msg?.type==='followOne' && msg.url===location.href){
-        const {url,account,target,clickId,expected}=msg;
-        if(clickId){
-          const button=profileButton(url,account,target);
-          if(takenOver || (initiallyHidden&&!document.hidden) || !button || button.dataset.testid!==clickId || !/^\d+-follow$/.test(clickId)) {reply('');return;}
-          button.click();
+      if (paused || document.hidden) {
+        // A document_start response can arrive before the bridge learns the
+        // account. Keep it in the page replay buffer and consume it on start.
+        timelineReplayedFor = '';
+        return;
+      }
+      const path = (() => { try { return new URL(data.url ?? '', location.origin).pathname; } catch { return ''; } })();
+      const source = /\/Following(?:\?|$)/.test(path) ? 'following' :
+        /\/HomeLatestTimeline(?:\?|$)/.test(path) ? 'home' : 'for-you';
+      if (!/^\/(?:home)?$/.test(location.pathname)) return;
+      const items = parseHomeTimeline(data.json, source, new Date(data.at).toISOString());
+      if (!items.length) return;
+      const fingerprint = readerSessionRevision + ':' + user + ':' + source + ':' + data.at + ':' + items.map(item =>
+        item.postId + ':' + item.views + ':' + (item.likes ?? '') + ':' + (item.replies ?? '') + ':' + (item.retweets ?? '') + ':' + (item.followers ?? '')
+      ).sort().join(',');
+      if (fingerprint === lastTimelineFingerprint || fingerprint === timelineInFlight) return;
+      timelineInFlight = fingerprint;
+      void (async () => {
+        try {
+          const result = await browser.runtime.sendMessage({
+            type: 'sample',
+            account: user,
+            items,
+            people: [],
+            fans: {},
+            sampledAt: new Date(receivedAt).toISOString(),
+          });
+          if (current().account !== user) return;
+          if (result?.ok === true) {
+            lastTimelineFingerprint = fingerprint;
+            lastScan = Date.now();
+            summary = '\u81ea\u52a8\u8bfb\u53d6\u9996\u9875 ' + items.length + ' \u6761';
+            notifyPanel();
+          } else {
+            failed = result?.reason || 'connection';
+          }
+        } catch {
+          failed = 'connection';
+        } finally {
+          if (timelineInFlight === fingerprint) timelineInFlight = '';
         }
-        readRelation(url,account,target,expected).then(reply);
+      })();
+    }
+    onReaderEvent((name, raw) => {
+      let data: unknown;
+      try { data = JSON.parse(raw); } catch { return; }
+      if (!data || typeof data !== 'object') return;
+      if (name === 'session-reset') {
+        const revision = (data as {revision?: unknown}).revision;
+        if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= 0) return;
+        readerSessionRevision = 0;
+        sessionOwner = '';
+        sessionOwnerId = '';
+        scanProgress = null;
+        resetTimelineState();
+      } else if (name === 'session') {
+        const revision = (data as {revision?: unknown}).revision;
+        if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= 0) return;
+        readerSessionRevision = revision;
+        sessionOwner = '';
+        sessionOwnerId = '';
+        resetTimelineState();
+      } else if (name === 'session-owner') {
+        const owner = data as {account?: unknown; id?: unknown; revision?: unknown};
+        if (owner.revision !== readerSessionRevision || !readerSessionRevision ||
+            typeof owner.account !== 'string' || !/^[A-Za-z0-9_]{1,15}$/.test(owner.account)) return;
+        const nextOwner = owner.account.toLowerCase();
+        const nextId = typeof owner.id === 'string' && /^[1-9]\d{0,19}$/.test(owner.id) ? owner.id : '';
+        if (sessionOwner !== nextOwner || sessionOwnerId !== nextId) resetTimelineState();
+        sessionOwner = nextOwner;
+        sessionOwnerId = nextId;
+        const before = account;
+        const viewer = current();
+        if (viewer.conflict) return;
+        if (viewer.account && viewer.account !== nextOwner) {
+          scanGeneration++;
+          scanProgress = null;
+          sendReaderCommand('stop');
+          sendReaderCommand('clear-timeline');
+          failed = '\u5f53\u524d\u767b\u5f55\u8d26\u53f7\u4e0e\u9875\u9762\u8d26\u53f7\u4e0d\u4e00\u81f4\uff0c\u5df2\u4e2d\u6b62\u626b\u63cf';
+          notifyPanel();
+          return;
+        }
+        if (viewer.account === nextOwner && before === nextOwner) {
+          bindReaderTimeline(nextOwner);
+          replayBoundTimeline(nextOwner);
+        }
+      } else if (name === 'timeline') {
+        receiveTimeline(data as {url?: string; at?: number; json?: unknown; account?: string; revision?: number});
+      } else if (name === 'profile') {
+        receiveProfile(data as ProfileSummary);
+      } else if (name === 'progress') {
+        const progress = data as {phase?: string; count?: number; total?: number};
+        if (typeof progress.phase === 'string') scanProgress = {
+          phase: progress.phase.slice(0, 40),
+          count: Number.isSafeInteger(progress.count) && progress.count! >= 0 ? progress.count! : 0,
+          ...(typeof progress.total === 'number' ? {total: progress.total} : {}),
+        };
+      }
+    });
+    browser.runtime.onMessage.addListener((msg,sender,reply)=>{
+      if(sender.id!==browser.runtime.id) return;
+      const background=sender.url===browser.runtime.getURL('/background.js');
+      if(!supported(location.href)) return;
+      if(!background && !(msg?.type==='status'&&panel(sender.url,browser.runtime.getURL('/popup.html')))) return;
+      if(background && msg?.type==='xScanLists'){
+        const user = current().account;
+        if(!user || paused || user!==msg.account) {
+          reply({ok:false,error:'账号已切换或采集已暂停'});
+          return;
+        }
+        if (!readerSessionRevision) {
+          reply({ok:false,error:'尚未捕获 X 登录态，请刷新 X 页面后重试'});
+          return;
+        }
+        if (sessionOwner && sessionOwner !== user) {
+          reply({ok:false,error:'当前登录账号与页面账号不一致，已中止扫描'});
+          return;
+        }
+        const revision = readerSessionRevision;
+        const generation=++scanGeneration;
+        scanProgress = null;
+        replayTimeline(true);
+        void requestReader<ScanResult>('api', 'api-result', {
+          type:'scan',
+          account:user,
+          revision,
+        }, 600_000).then(result => {
+          if(generation!==scanGeneration || paused || !supported(location.href) ||
+              current().account!==user || readerSessionRevision!==revision) {
+            reply({ok:false,error:'\u8d26\u53f7\u5df2\u5207\u6362\uff0c\u626b\u63cf\u5df2\u4e2d\u6b62'});
+            return;
+          }
+          reply(result ?? {ok:false,error:'X 接口读取超时'});
+        });
         return true;
       }
-      if(preview && msg?.type==='totalFans' && msg.url===location.href){
-        profileTotal(msg.url,msg.account).then(reply);
+      if(background && msg?.type==='xAction'){
+        const {account:requested,target,kind,targetId}=msg;
+        const user = current().account;
+        if(!user || paused || user!==requested ||
+           typeof target!=='string' || !/^[A-Za-z0-9_]{1,15}$/.test(target) ||
+           (kind!=='follow' && kind!=='unfollow') ||
+           (targetId!==undefined && (typeof targetId!=='string' || !/^[1-9]\d{0,19}$/.test(targetId)))) {
+          reply({ok:false,error:'账号已切换、采集已暂停或操作参数无效'});
+          return;
+        }
+        if(!readerSessionRevision) {
+          reply({ok:false,error:'尚未捕获 X 登录态，请刷新 X 页面后重试'});
+          return;
+        }
+        if(sessionOwner && sessionOwner!==user) {
+          reply({ok:false,error:'当前登录账号与页面账号不一致，操作已中止'});
+          return;
+        }
+        const revision=readerSessionRevision;
+        const generation=++scanGeneration;
+        scanProgress=null;
+        void requestReader<ProfileActionResult>('api','api-result',{
+          type:'action',
+          account:user,
+          target:target.toLowerCase(),
+          kind,
+          ...(targetId?{targetId}:{}),
+          revision,
+        },60_000).then(result=>{
+          if(generation!==scanGeneration || paused || !supported(location.href) ||
+             current().account!==user || readerSessionRevision!==revision) {
+            reply({ok:false,error:'账号已切换或操作已中止'});
+            return;
+          }
+          reply(result ?? {ok:false,error:'X 接口操作超时'});
+        });
         return true;
       }
-      if(preview && msg?.type==='snapshot' && msg.url===location.href) {
-        snapshot(msg.url,msg.account).then(reply);
-        return true;
+      if(background && msg?.type==='xStopScan'){
+        if(!paused) {
+          reply(false);
+          return;
+        }
+        scanGeneration++;
+        scanProgress=null;
+        sendReaderCommand('stop');
+        reply(true);
+        return;
+      }
+      if(background && msg?.type==='xScanProgress'){
+        reply(scanProgress);
+        return;
       }
       if (msg?.type === 'status') {
         const viewer=current();
-        reply({...viewer,progress,lastScan,summary,failed,source:source(),page:context(location.pathname,viewer.account)});
+        const base={
+          ...viewer,
+          ...(viewer.account&&!background?ownerProfile(viewer.account):{}),
+          ...(viewer.account && sessionOwner===viewer.account && sessionOwnerId
+            ?{accountId:sessionOwnerId}:{}),
+          origin:location.origin,
+          lastScan,
+          summary,
+          failed,
+          revision:viewerRevision,
+          readerSession:readerSessionRevision,
+          source:source(),
+          page:context(location.pathname,viewer.account),
+        };
+        if(msg.verifySession!==true) {
+          reply(base);
+          return;
+        }
+        void requestReader<{valid?:unknown;revision?:unknown}>(
+          'api',
+          'api-result',
+          {type:'session-check'},
+          1500,
+        ).then(result=>{
+          const valid=result?.valid===true && result.revision===readerSessionRevision &&
+            readerSessionRevision>0;
+          reply({
+            ...base,
+            readerSession:valid?readerSessionRevision:0,
+            sessionValid:valid,
+          });
+        },()=>reply({...base,readerSession:0,sessionValid:false}));
+        return true;
       }
     });
-    if(preview) {
-      void browser.runtime.sendMessage({type:'previewReady'}).catch(()=>undefined);
-      return;
-    }
     async function scan() {
-      if (!browser.runtime?.id || paused || document.visibilityState !== 'visible') return;
-      if (busy) { pending=true; return; }
+      if (!supported(location.href)||!browser.runtime?.id || paused || document.visibilityState !== 'visible') return;
+      if (busy || scanning) { pending=true; return; }
       const user = current().account;
       if (!user) return;
+      scanning = true;
+      try {
       const sampledAt = new Date().toISOString();
       const page = source();
       const route=context(location.pathname,user);
@@ -314,15 +559,22 @@ export default defineContentScript({
         notifyPanel();
       }
       let message;
-      if(auto && totalRequested!==user){
-        totalRequested=user;
-        void browser.runtime.sendMessage({type:'loadTotal',account:user}).catch(err=>console.error('粉丝总数读取失败',err));
-      }
       if(route!=='feed'&&!route.includes(':') || page==='other') clearPage();
       if(page==='other' && route==='feed') return;
+      if (route === 'feed' && /^\/(home)?$/.test(location.pathname)) {
+        // A feed URL can be reused after switching accounts while old cards
+        // remain mounted briefly. Drop cards owned by a different viewer.
+        for (const root of [...loaded]) {
+          const owner = owners.get(root);
+          if (owner && owner.user !== user) {
+            loaded.delete(root);
+            nearby.delete(root);
+            viewport.unobserve(root);
+            starts.delete(root);
+          }
+        }
+      }
       if (route==='foreign') {summary='其他人的粉丝';lastScan=Date.now();return;}
-      if (route==='followers' || route==='verified_followers') requested=user;
-      else requestFollowers(user);
       const people:Person[]=[];
       const now=Date.now();
       for(const cell of nearby) {
@@ -339,6 +591,7 @@ export default defineContentScript({
       } else {
         const items: Observation[] = [];
         const byPost = new Map<string,Observation>();
+        let homeAnchor:Element|undefined;
         let onScreen = 0;
         let missingViews = 0;
         let missingLink = 0;
@@ -346,28 +599,47 @@ export default defineContentScript({
         const fans: Record<string,number> = Object.create(null);
         const nodes=new Map<Element,{id:string;author?:Element}>();
         let wait=Infinity;
+        const reads: Array<{
+          article: Element;
+          author?: Element;
+          postId: string;
+          inView: boolean;
+          task: Promise<Awaited<ReturnType<typeof readPost>>>;
+        }> = [];
         for (const root of loaded) {
           if (!root.isConnected || root.matches(cells) || root.closest('[data-testid=notification]') || root.parentElement?.closest(postSelector+', [data-slot="embedded-tweet-frame"], [data-testid="quoteTweet"]')) continue;
           const post = locatePost(root);
           const inView = visible(post?.article ?? root);
           if (inView) onScreen++;
           if (!post) {
+            // A skeleton may be filled after an account switch. Never retain
+            // a stale preloaded card for the new viewer.
+            const owner = owners.get(root);
+            if (owner && owner.user !== user) {
+              if (inView) stale++;
+              continue;
+            }
             if (inView) missingLink++;
             continue;
           }
           const {article,postId} = post;
 
           const owner = owners.get(article) ?? owners.get(root);
-          if (owner && owner.user !== user && (!owner.postId || owner.postId === postId)) {
+          if (owner && owner.user !== user) {
             if (inView) stale++;
             continue;
           }
           owners.set(root,{user,postId});
           owners.set(article,{user,postId});
           if (!inView) starts.delete(article);
-          const result = readPost(post,page,sampledAt);
+          if(!homeAnchor && /^\/(home)?$/.test(location.pathname)) homeAnchor=article;
+          reads.push({article, author:post.author, postId, inView, task:readPost(post,page,sampledAt)});
+        }
+        for (const read of reads) {
+          const {article, postId, inView} = read;
+          const result = await read.task;
           if (!result) {if(inView) missingViews++; continue;}
-          nodes.set(article,{id:postId,author:post.author});
+          nodes.set(article,{id:postId,author:read.author});
           if(!inView) result.row.seenAt=null;
           else {
             let start=starts.get(article);
@@ -383,13 +655,15 @@ export default defineContentScript({
           const prior=byPost.get(postId);
           if(!prior || result.row.deep || (!prior.seenAt && inView)) byPost.set(postId,result.row);
         }
+        const homeNode = homeAnchor ?? document.querySelector(postSelector);
+        if(homeNode && !stale) await addHome(homeNode,byPost,fans,page,sampledAt);
         items.push(...byPost.values());
         for(const a of starts.keys()) if(!nodes.has(a)) starts.delete(a);
         window.clearTimeout(dwell);
         if(Number.isFinite(wait)) dwell=window.setTimeout(schedule,Math.ceil(wait));
         const count=ui.paint(nodes,saved,settings,user);
         showCount(settings.badge?count:0);
-        summary = !nearby.size && !document.querySelector(postSelector) ? '未找到帖子卡片' : !onScreen ? '请将帖子滚入屏幕' : [
+        summary = !nearby.size && !document.querySelector(postSelector) ? '未找到帖子卡片' : !onScreen ? (items.length?'已加载 '+items.length+' 条':'等待帖子数据') : [
           '本屏已读 '+items.filter(o=>o.seenAt).length+' 条',
           stale && '切号后请刷新 X',
           missingViews && missingViews+' 条未读到浏览量',
@@ -405,18 +679,22 @@ export default defineContentScript({
       busy = true;
       try {
         const result = await browser.runtime.sendMessage(message);
-        if (current().account !== user || paused) return;
+        if (paused || !supported(location.href) || current().account !== user) return;
         failed = result?.ok?'':result?.reason||'connection';
         if (!failed) {previous=fingerprint;lastScan=Date.now();}
       } catch (err) {
         if (browser.runtime?.id) {failed='connection';console.error('观测保存失败',err);}
       } finally {
         busy=false;
-        if (pending) {pending=false; schedule();}
+      }
+      } finally {
+        scanning=false;
+        if(pending){pending=false;schedule();}
       }
     }
     function schedule() {
-      if (frame || paused || document.hidden || !browser.runtime?.id) return;
+      if (!supported(location.href)||frame || paused || document.hidden || !browser.runtime?.id) return;
+      replayTimeline();
       frame = requestAnimationFrame(()=>{
         frame=0;
         void scan();
@@ -443,7 +721,7 @@ export default defineContentScript({
         // Bind the card at insertion, before it can scroll into a different account.
         // Preloaded cards remain separate from visible samples.
         const user = viewer();
-        if (!user && viewerSeen) ambiguous.add(el);
+        if (!user && viewerSeen && el.matches(cells)) ambiguous.add(el);
         if (ambiguous.has(el)) return;
         if (el.matches(cells)) {
           if(!cellOwners.has(el)) cellOwners.set(el,{user,path:cellPath()});
@@ -460,7 +738,7 @@ export default defineContentScript({
       node.querySelectorAll(selector).forEach(update);
     }
     const changes = new MutationObserver(records=>{
-      if (!browser.runtime?.id) {stop(); return;}
+      if (!supported(location.href)||!browser.runtime?.id) {stop(); return;}
       let user: string | null | undefined;
       const viewer = () => user===undefined ? (user=current().account) : user;
       for (const record of records) {
@@ -483,43 +761,76 @@ export default defineContentScript({
     }
     function start() {
       stop();
-      if (paused || document.hidden || !browser.runtime?.id) return;
+      if (!supported(location.href)||paused || document.hidden || !browser.runtime?.id || !document.body) return;
       changes.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,
         attributeFilter:['href','data-testid','datetime','aria-label','aria-selected','data-active']});
       document.addEventListener('scroll',schedule,{capture:true,passive:true});
       const user = current().account;
       track(document.body,true,()=>user);
       schedule();
+      replayTimeline();
+    }
+    function startWhenReady() {
+      if (document.body) {
+        start();
+        return;
+      }
+      document.addEventListener('DOMContentLoaded',()=>{
+        if (supported(location.href) && !paused && !document.hidden) start();
+      },{once:true});
     }
     browser.storage.onChanged.addListener((delta,area)=>{
+      if(!supported(location.href)) return;
       if(area==='local'&&delta.settings){settings=preferences(delta.settings.newValue);schedule();}
       const posts=delta['posts:'+account];
       if(area==='local'&&posts){saved=(posts.newValue??[]) as Observation[];schedule();}
-      if (area==='local' && delta.autoFollowers) {
-        auto=delta.autoFollowers.newValue!==false;
-        requested=totalRequested='';
-        progress='';
-        schedule();
-      }
       if (area==='local' && delta.paused) {
-        progress='';
         paused=Boolean(delta.paused.newValue);
-        totalRequested='';
+        if (paused) {
+          scanGeneration++;
+          scanProgress=null;
+          sendReaderCommand('stop');
+        }
         previous='';
-        start();
+        startWhenReady();
       }
     });
-    void browser.storage.local.get(['paused','autoFollowers','settings']).then(state=>{
-      settings=preferences(state.settings);
-      auto=state.autoFollowers!==false;
-      paused=Boolean(state.paused);
-      start();
-    });
-    document.addEventListener('visibilitychange',start);
+    let active=false;
+    function routeChanged(){
+      const enabled=supported(location.href);
+      if(enabled===active) return;
+      active=enabled;
+      if(!enabled){
+        scanGeneration++;
+        scanProgress=null;
+        sendReaderCommand('stop');
+        sendReaderCommand('clear-timeline');
+        paused=true;
+        stop();
+        account=null;
+        knownAccount='';
+        readerSessionRevision=0;
+        sessionOwner='';
+        sessionOwnerId='';
+        resetTimelineState();
+        saved=[];
+        previous='';
+        return;
+      }
+      void browser.storage.local.get(['paused','settings']).then(state=>{
+        if(!supported(location.href)) return;
+        settings=preferences(state.settings);
+        paused=Boolean(state.paused);
+        startWhenReady();
+      });
+    }
+    routeChanged();
+    (window as Window & {navigation?:EventTarget}).navigation?.addEventListener('currententrychange',routeChanged);
+    document.addEventListener('visibilitychange',startWhenReady);
     // React can update counts in memory without changing the DOM.
     const timer = window.setInterval(()=>{
       if (!browser.runtime?.id) {stop(); window.clearInterval(timer);}
-      else schedule();
+      else {routeChanged(); schedule();}
     },3000);
   },
 });

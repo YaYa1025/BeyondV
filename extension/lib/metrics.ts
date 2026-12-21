@@ -3,6 +3,7 @@ export type Mode = 'early' | 'validated' | 'lowFan';
 export type RankKind = 'growth' | 'views' | 'multiplier' | 'potential';
 
 export interface Observation {
+  excerpt?:string;
   postId: string;
   authorId: string;
   avatar?: string;

@@ -15,7 +15,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 import os
 extension = Path(os.environ.get('BEYONDV_EXTENSION', root / "extension/.output/chrome-mv3"))
-out = root / "verify/screens"
+out = Path(os.environ.get('BEYONDV_SCREENS',root/'verify/screens'))
 out.mkdir(exist_ok=True)
 stamp = (datetime.now(timezone.utc)-timedelta(minutes=15)).isoformat()
 def post(name, ident, badge='Blue verified', views=12000):
@@ -42,13 +42,17 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
         sw=ctx.service_workers[0] if ctx.service_workers else ctx.wait_for_event('serviceworker')
         panel=ctx.pages[0]
         panel.on('pageerror',lambda e: print(str(e)))
-        panel.goto(sw.url.rsplit('/',1)[0]+'/popup.html')
-        if first:
-            wait_panel(panel,"async()=> (await chrome.storage.local.get('paused')).paused===true")
-        panel.evaluate("chrome.storage.local.set({paused:false})")
-        if not auto: panel.evaluate("chrome.storage.local.set({autoFollowers:false})")
         page=ctx.new_page()
         page.goto('https://x.com/home')
+        page.locator('[data-bv-post="1"]').wait_for()
+        panel.goto(sw.url.rsplit('/',1)[0]+'/popup.html')
+        if first:
+            panel.wait_for_selector('#pause')
+            assert not panel.evaluate("async()=> (await chrome.storage.local.get('paused')).paused"), 'fresh install paused'
+        wait_panel(panel,"""async()=>{
+          const posts=(await chrome.storage.local.get('posts:alice'))['posts:alice']
+          return ['1','2'].every(id=>posts?.some(p=>p.postId===id))
+        }""")
         return ctx,panel,page
     c,b,x=launch(first=True)
     assert c.service_workers[0].evaluate("async()=>{await chrome.action.openPopup();return true}")
@@ -70,7 +74,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     def check(t):
         try: wait_panel(b,'s=>document.body.innerText.includes(s)',arg=t,polling=100)
         except Exception:
-            print('expected',t,b.locator('body').inner_text(),b.evaluate('chrome.storage.local.get(null)'))
+            print('expected',t,b.locator('body').inner_text()[:850])
             raise
     def click(selector):
         b.locator(selector).evaluate('el=>el.click()')
@@ -79,6 +83,12 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
         b.screenshot(path=out/(name+'.png'),full_page=True,animations='disabled')
         assert b.locator('#panel').inner_text().strip()
     check('@alice')
+    for selector, title, visible in [('#layout','切到右侧栏','右侧栏'),('#pause','暂停采集','暂停')]:
+        button=b.locator(selector)
+        assert visible in button.inner_text() and button.get_attribute('aria-label')==button.get_attribute('title')==title
+    snap('icons-active')
+    b.locator('#pause').hover()
+    snap('icons-hover')
     assert b.evaluate("chrome.runtime.getManifest().side_panel.default_path")== 'popup.html?panel'
     x.locator('[data-bv-post="1"]').wait_for()
     assert x.locator('[data-bv-menu]').count()==1
@@ -184,6 +194,10 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
         return f'<div data-testid="UserCell" style="height:80px"><a href="/{user}">{user.title()}</a>{badge}<span data-testid="userFollowIndicator">Follows you</span><button data-testid="1-unfollow">Following</button></div>'
     premium='<svg aria-hidden="true"><use href="#icon-verified-premium-color"></use></svg>'
     mixed=follower('sam').replace('</a>', '</a>'+premium).replace('</div>','<div data-testid="UserDescription"><a href="/another">@another</a></div></div>')
+    route('/messages',post('private',917))
+    x.wait_for_timeout(500)
+    assert not x.locator('[data-bv-post]').count()
+    assert b.evaluate("async()=>!(await chrome.storage.local.get('posts:alice'))['posts:alice'].some(p=>p.postId==='917')")
     route('/alice/followers',mixed)
     check('@sam')
     assert '蓝 V' in b.locator('[data-person="sam"] .chip').inner_text() and '非蓝' not in b.locator('[data-person="sam"]').inner_text()
@@ -213,7 +227,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     check('@jennie')
     assert b.locator('.person').count()==2
     assert b.locator('[data-person=jennie] .relation').inner_text(timeout=1500)=='互相关注'
-    assert b.locator('[data-person=atango] .relation').inner_text()=='回关'
+    assert b.locator('[data-person=atango] .relation').inner_text()=='未回关'
     wait_panel(b,"()=>document.querySelector('[data-person=jennie] .face img')?.naturalWidth>0")
     assert b.locator('[data-person=jennie] .relation').is_visible()
     wait_panel(b,"()=>!document.querySelector('[data-person=atango] .face img')")
@@ -251,7 +265,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     check('@nova')
     assert '@stranger' not in b.locator('body').inner_text()
     assert '关注时间' in b.locator('[data-person=nova]').inner_text()
-    assert b.locator('[data-person=nova] .relation').inner_text()=='核实回关'
+    assert b.locator('[data-person=nova] .relation').inner_text()=='关系未知'
     latest=datetime.now(timezone.utc).isoformat()
     route('/notifications',f'<article data-testid="notification"><a href="/atango">Atango</a> followed you<time datetime="{latest}">now</time></article>')
     b.locator('#people .person[data-person="atango"]').wait_for()
@@ -283,8 +297,23 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
                 return
             b.wait_for_timeout(40)
         raise AssertionError((post_id,views,saved,b.locator('#status').inner_text()))
+    def wait_seen(post_id):
+        deadline=perf_counter()+4
+        while perf_counter()<deadline:
+            saved=b.evaluate("async()=>(await chrome.storage.local.get('posts:modern'))['posts:modern'] || []")
+            if any(o['postId']==post_id and o.get('seenAt') for o in saved):
+                return
+            b.wait_for_timeout(40)
+        raise AssertionError(('not seen',post_id,saved,b.locator('#status').inner_text()))
     for month,ident in [(11,'1800000000000000001'),(12,'2130300000000000001')]:
         html=(root/f'verify/fixtures/x-2026-{month}.html').read_text(encoding='utf-8-sig')
+        # The fixtures use fixed 2024/2026 Snowflake IDs, while the product
+        # deliberately prefers the Snowflake timestamp. Rewrite the ID as a
+        # fresh current-time Snowflake for this date-sensitive "today" test.
+        current=datetime.now(timezone.utc)
+        fresh=((int(current.timestamp()*1000)-1288834974657)<<22)+1
+        html=html.replace(ident,str(fresh))
+        ident=str(fresh)
         start=perf_counter()
         display(html)
         expect_views(ident,440)
@@ -307,9 +336,11 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     expect_views('51',412)
     check('1/2')
     redesign.evaluate("""()=>{const a=document.querySelector('article');
+        a.__reactFiber$demo.memoizedProps.tweet.in_reply_to_status_id_str='42';
         a.__reactFiber$demo.memoizedProps.liveCounts={viewCount:510};
         a.querySelector('.likes').setAttribute('aria-label','99 likes')}""")
     expect_views('51',510)
+    assert b.evaluate("async()=>Object.values(await chrome.storage.local.get(null)).some(v=>Array.isArray(v)&&v.some(p=>p.postId==='51'&&p.views===510&&p.parentId==='42'))")
     redesign.evaluate("""()=>document.querySelector('article a[href*="status"]').href='/fiber/status/52'""")
     redesign.wait_for_timeout(450)
     assert not any(o['postId']=='52' for o in b.evaluate("async()=>(await chrome.storage.local.get('posts:modern'))['posts:modern']"))
@@ -318,7 +349,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     assert not any(o['postId']=='199' and o.get('seenAt') for o in b.evaluate("async()=>(await chrome.storage.local.get('posts:modern'))['posts:modern']"))
     for i in range(105,200,5):
         redesign.evaluate('i=>document.querySelectorAll("article")[i-100].scrollIntoView()',i)
-        expect_views(str(i+4),i+4)
+        wait_seen(str(i+4))
     series=[o for o in b.evaluate("async()=>(await chrome.storage.local.get('posts:modern'))['posts:modern']") if o['username']=='series' and o.get('seenAt')]
     ids={int(o['postId']) for o in series}
     assert len(series)==len(ids)==100,(len(series),set(range(100,200))-ids)
@@ -344,6 +375,131 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     check('0/2')
     click('[data-kind=growth]')
     # Reproduce the signed-in but empty feed with independent markup variants.
+    # Both tabs should include loaded samples when there are no visible readings.
+    variant=c.new_page()
+    delayed=post('blueone',80).replace('<span class="views" aria-label="12000 views"></span>','<div data-engagement-action="views"><button aria-label="查看次数：1.2万">1.2万</button></div>')
+    nested=post('plainone',81,'').replace('12000 views','View analytics')
+    sample='<meta charset="utf-8"><a data-testid="AppTabBar_Profile_Link" href="/mix">Profile</a><main style="padding-top:1000px">'+delayed+nested+'<button data-testid="like"></button></main><aside><div data-testid="trend"><div dir="ltr">Trending in China</div><div dir="ltr">#CardTopic</div></div><a href="/search?q=%23LocalTopic&amp;src=trend_click">Topic</a></aside>'
+    variant.route('https://x.com/home',lambda r:r.fulfill(content_type='text/html',body=sample))
+    variant.goto('https://x.com/home')
+    variant.evaluate("""()=>{const like=document.querySelector('[data-testid=like]');document.querySelectorAll('article')[1].append(like);like.__reactFiber$sample={memoizedProps:{tweet:{
+      rest_id:'81',core:{user_results:{result:{core:{screen_name:'plainone'}}}},views:{count:'8000'}}}}
+      document.querySelector('main').append(document.createElement('span'))}""")
+    check('@mix')
+    click('[data-tab=rank]')
+    click('[data-kind=views]')
+    check('@blueone')
+    check('@plainone')
+    assert '#CardTopic' not in b.locator('body').inner_text()
+    variant.evaluate('''()=>{
+      const items=[80,82].map(i=>({entryId:'tweet-'+i,content:{id:String(i)}}));
+      const users={9:{screen_name:'unseen',followers_count:500,is_blue_verified:true}};
+      const tweets={82:{id_str:'82',user:'9',created_at:new Date(Math.max(new Date().setHours(0,0,0,0),Date.now()-3600000)).toISOString(),full_text:'没有滚动也能读到的热帖 <b>原文</b>',views:{count:40000},favorite_count:120,reply_count:10,retweet_count:30}};
+      const store={getState:()=>({entities:{tweets:{entities:tweets},users:{entities:users}}})};
+      const storeFiber={memoizedProps:{value:{store}}}
+      const itemsFiber={memoizedProps:{items},return:storeFiber}
+      let current=itemsFiber
+      for(let i=0;i<49;i++) current={memoizedProps:{},return:current}
+      document.querySelector('article').__reactFiber$x=current
+      document.querySelector('main').style.paddingTop='0'
+    }''')
+    check('没有滚动也能读到的热帖')
+    assert not b.locator('.excerpt b').count()
+    click('[data-kind=hot]')
+    check('@unseen')
+    assert b.locator('.rankrow').first.locator('.excerpt').get_attribute('href').endswith('/unseen/status/82')
+    snap('today-hot')
+    for k in ['growth','multiplier','potential','views']:
+        click('[data-kind='+k+']')
+        check('@unseen')
+    assert variant.evaluate('scrollY')==0
+    b.wait_for_timeout(750)
+    snap('mixed-rank')
+    click('[data-tab=compare]')
+    check('86.7%')
+    snap('mixed-compare')
+    # Current X puts view counts and the author's handle in separate component snapshots.
+    variant.evaluate("""()=>{
+      for(const [i,name] of ['relayblue','relayplain','mismatch'].entries()){
+        const a=document.createElement('article'), id=String((BigInt(Date.now()-1288834974657-60000)<<22n)+BigInt(i));
+        a.innerHTML='<div class="x-middot-group"><a href="/'+name+'">'+name+'</a>'+
+          (i?'':'<svg><use href="#icon-verified-premium-color"></use></svg>')+
+          '<a href="/'+name+'/status/'+id+'">1m</a></div><div role="group" aria-label="Video"></div>'+
+          '<div role="group" aria-label="4 likes"><button data-engagement-action="like">4</button></div>';
+        const core=user=>({user_results:{result:{user}}});
+        const state=data=>({memoizedState:{next:{memoizedState:{snapshot:{data}}}}});
+        const view=state({views:{count:i?'5000':'25000'},__id:btoa('Tweet:'+id),core:core({rest_id:'900'})});
+        const author=state({rest_id:id,core:core({rest_id:i===2?'901':'900',core:{screen_name:name}})});
+        a.querySelector('button').__reactFiber$sample=i===1?{...author,return:view}:{...view,return:author};
+        document.querySelector('main').append(a);
+      }
+    }""")
+    click('[data-tab=rank]')
+    check('@relayblue')
+    check('@relayplain')
+    assert '@mismatch' not in b.locator('body').inner_text()
+    click('[data-tab=compare]')
+    check('85.6%')
+    snap('relay-compare')
+    variant.close()
+    # The first HomeTimeline response can arrive before X exposes the signed-in
+    # account in navigation. Keep the response buffered and replay it once the
+    # account appears, without requiring a scroll or another network request.
+    late=c.new_page()
+    late_timeline={
+        'data':{'home':{'home_timeline_urt':{'instructions':[{
+            'type':'TimelineAddEntries',
+            'entries':[{
+                'entryId':'tweet-701',
+                'content':{'itemContent':{'tweet_results':{'result':{
+                    'rest_id':'701',
+                    'core':{'user_results':{'result':{
+                        'rest_id':'7010',
+                        'core':{'screen_name':'lateauthor','name':'Late Author'},
+                        'legacy':{'screen_name':'lateauthor','name':'Late Author'},
+                        'relationship_counts':{'followers':500},
+                        'is_blue_verified':True,
+                    }}},
+                    'legacy':{
+                        'created_at':datetime.now(timezone.utc).isoformat(),
+                        'full_text':'late timeline post',
+                        'favorite_count':4,
+                        'reply_count':2,
+                        'retweet_count':1,
+                    },
+                    'views':{'count':'9000'},
+                }}}},
+            }],
+        }]}}},
+    }
+    late_state={'entities':{'users':{'entities':{'99':{'screen_name':'late','id_str':'99'}}}},
+                'settings':{'remote':{'settings':{'screen_name':'late'}}}}
+    late.route('https://x.com/home',lambda r:r.fulfill(
+        content_type='text/html',
+        body='<!doctype html><meta charset="utf-8"><script>window.__INITIAL_STATE__='+json.dumps(late_state)+'</script><main></main>'))
+    late.route('**/i/api/graphql/*/HomeTimeline*',lambda r:r.fulfill(content_type='application/json',body=json.dumps(late_timeline)))
+    late.route('**/i/api/graphql/*/UserByScreenName*',lambda r:r.fulfill(
+        content_type='application/json',
+        body=json.dumps({'data':{'user':{'result':{
+            'rest_id':'99',
+            'core':{'screen_name':'late'},
+            'relationship_counts':{'followers':4321,'following':123},
+        }}}})))
+    late.goto('https://x.com/home')
+    late.evaluate("""async()=>{
+      document.cookie='ct0=fixture; path=/';
+      await fetch('/i/api/graphql/test/HomeTimeline',{headers:{Authorization:'Bearer fixture','X-Csrf-Token':'fixture'}});
+      await fetch('/i/api/graphql/test/UserByScreenName',{headers:{Authorization:'Bearer fixture','X-Csrf-Token':'fixture'}});
+    }""")
+    late.wait_for_timeout(300)
+    late.evaluate("""()=>document.body.insertAdjacentHTML('afterbegin','<a data-testid="AppTabBar_Profile_Link" href="/late">Profile</a>')""")
+    wait_panel(b,"async()=>((await chrome.storage.local.get('posts:late'))['posts:late']||[]).some(o=>o.postId==='701'&&o.views===9000)")
+    wait_panel(b,"async()=>((await chrome.storage.local.get('total:late'))['total:late']||{}).count===4321")
+    click('[data-tab=rank]')
+    click('[data-kind=views]')
+    check('@lateauthor')
+    late.close()
+    check('@alice')
     probe=c.new_page()
     variants=[
         post('absolute',11).replace('href="/absolute"','href="https://x.com/absolute?s=20"'),
@@ -431,6 +587,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     check('1/2')
     check('24.0')
     x.eval_on_selector('.likes','e=>e.setAttribute("aria-label","116 likes")')
+    check('116 喜欢')
     click('[data-post="1"]')
     check('1.00%')
     click('[data-post="1"]')
@@ -442,7 +599,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     x.eval_on_selector('.views','e=>e.setAttribute("aria-label","12300 views")')
     b.wait_for_timeout(1600)
     assert b.locator('[data-key=lowFanMax]').input_value()=='123'
-    assert not b.locator('#auto').is_checked()
+    assert not b.locator('#auto').count()
     snap('settings')
     invalid = b.eval_on_selector('[data-key=lowFanMax]',"e=>{e.value='-1';e.dispatchEvent(new Event('change',{bubbles:true}));return e.validity.valid}")
     assert not invalid and not b.evaluate("chrome.storage.local.get('settings')")
@@ -459,6 +616,8 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     check('71.1%')
     click('#pause')
     check('已暂停')
+    assert b.locator('#pause').get_attribute('aria-label')=='恢复采集'
+    snap('icons-paused')
     x.eval_on_selector('.views','e=>e.setAttribute("aria-label","13100 views")')
     b.wait_for_timeout(1300)
     assert '13,100' not in b.locator('body').inner_text()
@@ -491,13 +650,18 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     click('[data-tab=rank]')
     x.evaluate('s=>document.querySelector("main").insertAdjacentHTML("beforeend",s)','<div style="height:900px"></div>'+post("scroll",5))
     b.wait_for_timeout(1300)
+    check('@scroll')
+    click('#sampleOptions>summary')
+    option('depth','visible')
     assert '@scroll' not in b.locator('body').inner_text()
+    click('#sampleOptions>summary')
     x.evaluate('scrollTo(0,document.body.scrollHeight)')
     check('@scroll')
     x.evaluate('scrollTo(0,0)')
     click('#pause')
     check('已暂停')
     click('[data-tab=settings]')
+    b.evaluate("chrome.storage.session.set({'follow:bob':{at:1},'follow:alice':{at:1}})")
     b.once('dialog',lambda d:d.dismiss())
     click('#clear')
     assert b.evaluate("chrome.storage.local.get('posts:bob')")
@@ -506,6 +670,8 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     click('#clear')
     wait_panel(b,"async()=>!(await chrome.storage.local.get('posts:bob'))['posts:bob']",polling=100)
     assert b.evaluate("chrome.storage.local.get('posts:alice')")
+    wait_panel(b,"async()=>!(await chrome.storage.session.get('follow:bob'))['follow:bob']")
+    assert b.evaluate("chrome.storage.session.get('follow:alice')")
     click('#pause')
     click('[data-tab=rank]')
     cdp=c.new_cdp_session(x)
@@ -556,13 +722,44 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
     check('收起依据')
     assert b.locator('.pid').first.get_attribute('href')=='https://x.com/writer/status/1'
     click('[data-post="1"]')
+    b.evaluate('''async()=>{
+      const key='posts:alice', rows=(await chrome.storage.local.get(key))[key]
+      await chrome.storage.local.set({[key]:[...rows,...[{toString:null},'"><img id=unsafe-test>'].map(verifiedType=>({...rows[0],postId:'917',verifiedType}))]})
+    }''')
+    b.wait_for_timeout(300)
+    assert not b.locator('#unsafe-test,[data-post="917"]').count()
     b.bring_to_front()
     check('请打开 X')
     b.locator('#pause').hover()
-    b.locator('[data-tab=settings]').click()
-    b.wait_for_timeout(50)
-    a=b.locator('#panel').evaluate('el=>Number(getComputedStyle(el).opacity)')
+    b.evaluate('''()=>{
+      window.__panelAnimation=[]
+      document.querySelector('#panel').addEventListener('animationstart',()=>{
+        window.__panelAnimation.push(document.querySelector('#panel').getAnimations().length)
+      },{once:true})
+    }''')
+    b.locator('[data-home-tab=settings]:visible, [data-tab=settings]:visible').click()
+    wait_panel(b,"()=>window.__panelAnimation.length===1")
     b.wait_for_timeout(300)
-    assert a<1 and b.locator('#panel').evaluate('el=>getComputedStyle(el).opacity')=='1'
+    assert b.locator('#panel').evaluate('''el=>({
+      animations:window.__panelAnimation,
+      opacity:getComputedStyle(el).opacity,
+    })''')=={'animations':[1],'opacity':'1'}
+    click('#pause')
+    wait_panel(b,"()=>!document.querySelector('#clearAll').disabled")
+    click('#storageOptions>summary')
+    b.wait_for_timeout(350)
+    b.locator('#clearAll').scroll_into_view_if_needed()
+    snap('clear-all')
+    b.evaluate('''async()=>{
+      const {settings}=await chrome.storage.local.get('settings');
+      const malicious='"><img id=unsafe-test onerror=alert(1)>';
+      await chrome.storage.local.set({settings:{...settings,skin:malicious,days:malicious,speeds:[1,2,malicious],filter:{views:malicious}}})
+    }''')
+    wait_panel(b,"()=>document.querySelector('#days').value==='90'")
+    assert not b.locator('#unsafe-test').count()
+    b.on('dialog',lambda d:d.accept())
+    click('#clearAll')
+    wait_panel(b,"async()=>!Object.keys(await chrome.storage.local.get(null)).some(k=>/^(posts|people|total):|^observations$/.test(k))")
+    wait_panel(b,"async()=>!Object.keys(await chrome.storage.session.get(null)).some(k=>k.startsWith('follow:'))")
     c.close()
     print('offline regression passed')

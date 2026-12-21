@@ -134,3 +134,176 @@ test('自定义权重按正值归一，缺失全部有效维度时不显示零�
   assert.deepEqual(scoreAll(rows,'early',{speed:80,engagement:0}).map(r=>r.score),[0,100]);
   assert.deepEqual(scoreAll(rows,'early',{multiplier:80}).map(r=>r.score),[null,null]);
 });
+
+test('暂停、切号或排队期间操作失效时，关系结果不会写入本地',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={settings:{days:365},paused:false};
+  const write=createWriter({
+    get:async()=>structuredClone(db),
+    set:async data=>Object.assign(db,structuredClone(data)),
+    remove:async key=>delete db[key],
+  },()=>time);
+  const fan={id:'1',handle:'fan',name:'Fan',badge:'none'};
+  const owner={id:'2',handle:'owner',name:'Owner',badge:'blue'};
+  await write({
+    type:'relations',account:'alice',
+    followers:[fan,owner],following:[owner],reportedFollowers:2,reportedFollowing:1,
+  });
+  const before=structuredClone(db);
+  let allowed=false;
+  const blocked=await write({
+    type:'relations',account:'alice',
+    followers:[fan,{...owner,name:'Stale'}],following:[owner],
+    guard:async()=>allowed,
+  });
+  assert.equal(blocked,false);
+  assert.deepEqual(db,before);
+
+  allowed=true;
+  const saved=await write({
+    type:'mutual',account:'alice',handle:'fan',id:'1',guard:async()=>allowed,
+  });
+  assert.equal(saved,true);
+  assert.ok(db['relations:alice'][0].following.some(row=>row.handle==='fan'));
+
+  db.paused=true;
+  const paused=await write({
+    type:'unfollow',account:'alice',handle:'fan',id:'1',guard:async()=>true,
+  });
+  assert.equal(paused,false);
+  assert.ok(db['relations:alice'][0].following.some(row=>row.handle==='fan'));
+});
+
+test('静默取关同时清理完整与部分快照、关系标记和关注总数',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const target={id:'4',handle:'bad',name:'Bad',badge:'none',mutual:false,zero:true};
+  const stay={id:'2',handle:'stay',name:'Stay',badge:'blue',mutual:true};
+  const snapshot={
+    at:time,reportedFollowers:2,reportedFollowing:2,
+    followers:[stay],following:[stay,target],
+  };
+  const db={
+    settings:{days:365},paused:false,
+    'people:alice':[
+      {id:'2',handle:'stay',name:'Stay',badge:'blue',mutual:true,discovered:time},
+      {id:'4',handle:'bad',name:'Bad',badge:'none',mutual:false,discovered:time},
+    ],
+    'relations:alice':[snapshot,{...snapshot,at:time-1000}],
+    'partial:alice':[{...snapshot,at:time+1000}],
+    'mutual:alice':{at:time-1000,ids:['2','4'],established:true},
+  };
+  const write=createWriter({
+    get:async()=>structuredClone(db),
+    set:async data=>Object.assign(db,structuredClone(data)),
+    remove:async key=>delete db[key],
+  },()=>time+2000);
+  let allowed=false;
+  assert.equal(await write({
+    type:'unfollow',account:'alice',handle:'bad',id:'4',guard:async()=>allowed,
+  }),false);
+  assert.deepEqual(db['relations:alice'][0],snapshot);
+
+  allowed=true;
+  assert.equal(await write({
+    type:'unfollow',account:'alice',handle:'bad',id:'4',guard:async()=>allowed,
+  }),true);
+  for(const key of ['relations:alice','partial:alice']){
+    const current=db[key][0];
+    assert.deepEqual(current.following.map(row=>row.handle),['stay']);
+    assert.equal(current.reportedFollowing,1);
+    assert.equal(current.followers.find(row=>row.id==='2').mutual,true);
+  }
+  assert.equal(db['people:alice'].find(row=>row.id==='4').mutual,false);
+  assert.deepEqual(db['mutual:alice'].ids,['2','4']);
+
+  db.paused=true;
+  const before=structuredClone(db);
+  assert.equal(await write({
+    type:'unfollow',account:'alice',handle:'stay',id:'2',guard:async()=>true,
+  }),false);
+  assert.deepEqual(db,before);
+});
+
+test('互动记录按账号隔离，失败保留旧事件，成功空结果明确标记', async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  let now=Date.parse('2026-12-21T00:00:00Z');
+  const db={settings:{days:365}};
+  const write=createWriter({
+    get:async()=>structuredClone(db),
+    set:async data=>Object.assign(db,structuredClone(data)),
+    remove:async key=>delete db[key],
+  },()=>now);
+  const row={
+    tweetId:'7001',kind:'reply',direction:'inbound',createdAt:now-60_000,
+    authorId:'2',authorHandle:'bob',authorName:'Bob',targetId:'1',targetHandle:'me',
+  };
+  await write({type:'interactions',account:'alice',events:[row],complete:true});
+  assert.equal(db['interactions:alice'].events.length,1);
+  assert.equal(db['interactions:alice'].complete,true);
+
+  await write({type:'interactions',account:'bob',events:[],complete:true});
+  assert.deepEqual(db['interactions:bob'].events,[]);
+  assert.equal(db['interactions:bob'].complete,true);
+
+  await write({type:'interactions',account:'alice',events:[],complete:true});
+  assert.deepEqual(db['interactions:alice'].events,[]);
+  assert.equal(db['interactions:alice'].complete,true);
+
+  await write({type:'interactions',account:'alice',events:[row],complete:true});
+  assert.equal(db['interactions:alice'].events.length,1);
+
+  await write({type:'interactions',account:'alice',events:[],error:'读取中断',complete:false});
+  assert.equal(db['interactions:alice'].events.length,1);
+  assert.equal(db['interactions:alice'].error,'读取中断');
+  assert.equal(db['interactions:alice'].complete,false);
+
+  db.paused=true;
+  const before=structuredClone(db);
+  assert.equal(await write({type:'interactions',account:'alice',events:[],complete:true}),false);
+  assert.deepEqual(db,before);
+  db.paused=false;
+
+  now+=31*86_400_000;
+  await write({type:'prune'});
+  assert.equal(db['interactions:alice'],undefined);
+  assert.equal(db['interactions:bob'],undefined);
+});
+
+test('独占任务与普通写入共用同一队列，后续写入读取导入后的状态', async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const order=[];
+  const db={};
+  let release;
+  const gate=new Promise(resolve=>{release=resolve});
+  const write=createWriter({
+    get:async()=>structuredClone(db),
+    set:async data=>{
+      order.push('set:'+Object.keys(data)[0]);
+      Object.assign(db,structuredClone(data));
+    },
+    remove:async key=>delete db[key],
+  },()=>time);
+
+  const first=write({type:'pause',paused:true});
+  const exclusive=write.exclusive(async()=>{
+    order.push('exclusive:start');
+    await gate;
+    db.imported=true;
+    order.push('exclusive:end');
+    return 'imported';
+  });
+  const second=write({type:'pause',paused:false});
+  release();
+
+  assert.equal(await first,true);
+  assert.equal(await exclusive,'imported');
+  assert.equal(await second,true);
+  assert.deepEqual(order,[
+    'set:paused',
+    'exclusive:start',
+    'exclusive:end',
+    'set:paused',
+  ]);
+  assert.equal(db.imported,true);
+  assert.equal(db.paused,false);
+});

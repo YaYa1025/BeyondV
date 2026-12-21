@@ -42,10 +42,65 @@ export interface Settings extends Rule {
   rules:{name:string;value:Rule}[];
 }
 export function preferences(saved:unknown):Settings {
-  return {...defaultThresholds,mode:'early',skin:'heat',viewPosition:'labels',unit:'hour',speeds:[1000,5000,10000],showSpeed:true,showViews:true,interactions:true,hoverInfo:true,depth:'visible',source:'',quick:'all',filter:{},
+  const result:Settings={...defaultThresholds,mode:'early',skin:'heat',viewPosition:'labels',unit:'hour',speeds:[1000,5000,10000],showSpeed:true,showViews:true,interactions:true,hoverInfo:true,depth:'visible',source:'',quick:'all',filter:{},
     action:'mark',density:'compact',language:'auto',theme:'auto',days:90,enhance:true,
     tags:true,stripe:true,badge:true,fansOn:true,plain:false,filtered:false,filters:[],rules:[],
-    ...saved as Partial<Settings>};
+  };
+  if(!object(saved)) return result;
+  for(const key of Object.keys(result) as (keyof Settings)[]){
+    if(typeof result[key]==='boolean' && typeof saved[key]==='boolean') Object.assign(result,{[key]:saved[key]});
+  }
+  const choices={
+    skin:'signal badges sticker terminal heat neon',viewPosition:'labels actions',unit:'hour minute',
+    depth:'loaded visible deep',source:'for-you following home search profile detail other',
+    quick:'all blue none hot burst custom',action:'mark hide summary',density:'mini compact full',
+    language:'auto zh en',theme:'auto light dark'
+  };
+  for(const [key,options] of Object.entries(choices)){
+    const value=saved[key];
+    if(typeof value==='string'&&options.split(' ').includes(value)) Object.assign(result,{[key]:value});
+  }
+  const speeds=saved.speeds;
+  if(Array.isArray(speeds)&&speeds.length===3&&speeds.every(Number.isSafeInteger)
+    &&speeds[0]>0&&speeds[0]<speeds[1]&&speeds[1]<speeds[2]) result.speeds=speeds;
+  result.days=retention(saved);
+  result.filter=filter(saved.filter);
+  result.filters=presets(saved.filters,filter);
+  result.rules=presets(saved.rules,rule);
+  return Object.assign(result,rule(saved));
+}
+function object(value:unknown):value is Record<string,unknown>{
+  return !!value && typeof value==='object' && !Array.isArray(value);
+}
+export function retention(settings:unknown){
+  const days=object(settings)?settings.days:null;
+  return typeof days==='number'&&Number.isInteger(days)&&days>=1&&days<=365?days:90;
+}
+function valid(value:unknown):value is number{
+  return typeof value==='number'&&Number.isFinite(value)&&value>=0;
+}
+function filter(value:unknown){
+  const f:Filter={};
+  if(!object(value)) return f;
+  if(typeof value.badge==='string'&&['blue','none','business','government','unknown'].includes(value.badge)) f.badge=value.badge;
+  for(const key of ['fans','views','hours','ratio','rate'] as const) if(valid(value[key])) f[key]=value[key];
+  return f;
+}
+function rule(value:unknown):Rule{
+  const r:Rule={...defaultThresholds,mode:'early'};
+  if(!object(value)) return r;
+  if(value.mode==='validated'||value.mode==='lowFan') r.mode=value.mode;
+  for(const key of Object.keys(defaultThresholds) as (keyof Thresholds)[]) if(valid(value[key])) r[key]=value[key];
+  const w=value.weights;
+  const keys=['speed','multiplier','freshness','engagement'];
+  if(object(w)&&keys.every(k=>valid(w[k])&&w[k]<=100)&&keys.some(k=>Number(w[k])>0)
+     &&(r.mode!=='lowFan'||w.multiplier)) r.weights=Object.fromEntries(keys.map(k=>[k,Number(w[k])]));
+  return r;
+}
+function presets<T>(items:unknown,parse:(value:unknown)=>T){
+  if(!Array.isArray(items)) return [];
+  return items.slice(-100).flatMap(p=>object(p)&&typeof p.name==='string'&&p.name.length>0&&p.name.length<=24&&object(p.value)
+    ?[{name:p.name,value:parse(p.value)}]:[]);
 }
 export function english(s:Settings) {
   return s.language==='en'||(s.language==='auto'&&navigator.language.startsWith('en'));

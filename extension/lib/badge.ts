@@ -10,7 +10,11 @@ export function badge(author?: Element): VerifiedType {
   if (/business|organization|gold|企业|组织|金色/i.test(label)) return 'business';
   if (/blue|premium|蓝色/i.test(label)) return 'blue';
   const svg=icon.closest('svg') ?? icon.querySelector('svg');
-  if(svg && /^(rgb\(29, 155, 240\)|rgb\(29, 161, 242\))$/.test(getComputedStyle(svg).fill)) return 'blue';
+  if(svg){
+    const style=getComputedStyle(svg);
+    const fill=style.fill==='currentcolor'?style.color:style.fill;
+    if(/^(rgb\(29, 155, 240\)|rgb\(29, 161, 242\))$/.test(fill)) return 'blue';
+  }
   return 'unknown';
 }
 

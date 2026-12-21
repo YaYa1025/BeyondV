@@ -1,0 +1,50 @@
+:root {
+  --sun:#ffed28;
+  --coal:#15100f;
+  --lift:0 3px 4px #19110c22,0 1px 2px #19110c09;
+  --bp-paper: #fff;
+  --bp-pebble: #FFFFFF;
+  --bp-chip: #f6f6f7;
+  --bp-hairline: #E2E3E3;
+  --bp-outline: #D6D8D8;
+  --bp-ink: #15100f;
+  --bp-text: #211e1b;
+  --bp-secondary: #686564;
+  --bp-tertiary: #B4B7B8;
+  --bp-basalt: #1C1D1E;
+  --bp-basalt-top: #030303;
+  --bp-basalt-mid: #15100f;
+  --bp-basalt-low: #3A3B3C;
+  --bp-emblem-grey: #58595A;
+  --bp-lavender: #B49BE6;
+  --bp-sand: #E8DAC2;
+  --bp-sage: #BDD0C2;
+  --bp-mist: #CAD6E2;
+  --bp-radius-row: 12px;
+  --bp-radius-panel: 14px;
+  --bp-radius-card: 14px;
+  --bp-radius-slab: 16px;
+  --bp-radius-pill: 9px;
+  --bp-page-margin: 16px;
+  --bp-card-gap: 12px;
+  --bp-card-padding: 20px;
+  --bp-tab-bar: 58px;
+  --bp-font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+
+:root[data-theme="dark"] {
+  --bp-paper: #111213;
+  --bp-pebble: #1C1D1F;
+  --bp-chip: #27292B;
+  --bp-hairline: #2A2C2E;
+  --bp-outline: #36383A;
+  --bp-ink: #F2F3F3;
+  --bp-text: #D3D5D6;
+  --bp-secondary: #8F9294;
+  --bp-tertiary: #5E6163;
+  --bp-basalt: #F2F3F3;
+  --bp-basalt-top: #000000;
+  --bp-basalt-mid: #0B0C0D;
+  --bp-basalt-low: #2A2B2C;
+  --bp-emblem-grey: #4A4B4C;
+}
