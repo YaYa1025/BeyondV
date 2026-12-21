@@ -966,7 +966,11 @@ function settingsView(): string {
   const w = weightsFor(settings.mode, false, omit, settings.weights);
   const maxW = Math.max(...Object.values(w));
   return `
-    <div class="section-head"><h2>设置</h2><span>本地保存</span></div>
+    <div class="section-head"><h2>设置</h2>
+      <a class="feedback" href="https://hcn96doucmlr.feishu.cn/share/base/shrcnyKNXKrHfZPvT46NBKaqzUd" target="_blank" rel="noopener noreferrer" title="在新标签页打开飞书表单">意见反馈
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>
+      </a>
+    </div>
     <div class="settings"><section class="sheet"><h3>关系操作</h3>
     <p class="disclaimer">回关、关注和取关会复用当前已登录 X 页面静默完成，不打开新标签，也不切换页面。白名单、忽略和备注只保存在本机，不会修改 X。</p>
     <p class="disclaimer">批量操作过多可能导致账号受限，请按需逐个使用。</p>

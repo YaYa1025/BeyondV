@@ -297,6 +297,8 @@ const phrases:Record<string,string>={
   "也不能推断全站规则":"No platform-wide inference",
   "设置":"Settings",
   "本地保存":"Local",
+  "意见反馈":"Feedback",
+  "在新标签页打开飞书表单":"Open Feishu form in a new tab",
   "数据读取":"Collection",
   "打开":"Open ",
   "或切号时同步一次粉丝首屏":" or switch account to sync followers once",

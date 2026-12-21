@@ -16,6 +16,8 @@
   background:var(--sun);color:var(--coal);font-weight:800;box-shadow:none
 }
 #panel .section-head {margin:6px 1px 12px;align-items:center;flex-wrap:wrap}
+#panel .feedback {display:inline-flex;align-items:center;gap:3px;min-height:32px;padding:0 8px;border-radius:8px;color:inherit;font-size:13px;font-weight:600;transition:background .16s}
+#panel .feedback:is(:hover,:focus-visible) {background:color-mix(in srgb,currentColor 9%,transparent)}
 #panel .section-head h2 {display:flex;align-items:center;gap:8px;font-size:21px;line-height:1.2;letter-spacing:-.5px;overflow-wrap:anywhere}
 .section-head h2 .bv-art {width:39px;flex:none;color:var(--coal)}
 #panel .section-head:not(:has(.bv-art)) h2 {font-size:17px}
