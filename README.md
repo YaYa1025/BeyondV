@@ -5,21 +5,21 @@
 <p align="center"><strong>在 X 上看懂关注变化，找回刷到的热帖，看看最近和谁聊得最多。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/YaYa1025/BeyondV/releases/tag/v0.1.18"><img src="https://img.shields.io/badge/BeyondV-v0.1.18-ffe528?labelColor=191919" alt="BeyondV v0.1.18"></a>
+  <a href="https://github.com/YaYa1025/BeyondV/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/BeyondV-v0.2.1-ffe528?labelColor=191919" alt="BeyondV v0.2.1"></a>
   <img src="https://img.shields.io/badge/Chrome-MV3-4285F4?labelColor=191919" alt="Chrome Manifest V3">
   <img src="https://img.shields.io/badge/%E7%95%8C%E9%9D%A2-%E4%B8%AD%E6%96%87%C2%B7English-2EA06F?labelColor=191919" alt="中文和英文界面">
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/YaYa1025/BeyondV/releases/download/v0.1.18/BeyondV-0.1.18-feedback.zip">下载 Chrome 安装包</a></strong>　·　
+  <strong><a href="https://github.com/YaYa1025/BeyondV/releases/download/v0.2.1/BeyondV-0.2.1-local.zip">下载 Chrome / Edge 安装包</a></strong>　·　
   <a href="#install">安装步骤</a>　·　<a href="#faq">常见问题</a>　·　<a href="https://hcn96doucmlr.feishu.cn/share/base/shrcnyKNXKrHfZPvT46NBKaqzUd">匿名反馈</a>
 </p>
 
-BeyondV 是一款给 X（Twitter）用户的 Chrome 扩展。平时刷时间线，在帖子下面就能看浏览量和互动数据。想复盘时，打开浏览器右侧栏，边看原帖边对照榜单。浮窗和侧栏共用同一份记录。
+BeyondV 是一款给 X（Twitter）用户的 Chrome / Edge 扩展。平时刷时间线，在帖子下面就能看浏览量和互动数据。想复盘时，打开浏览器右侧栏，边看原帖边对照榜单。浮窗和侧栏共用同一份记录。
 
 **第一次打开，建议先做两件事。** 在「粉丝」里扫描一次，给以后的关注变化留个起点。然后回到 X 刷几条帖子，打开「榜单」，就能看到刚才那批帖子里哪些浏览量最高。
 
-<p align="center"><a href="#people">粉丝与互关</a>　 /　 <a href="#posts">热帖与对比</a>　 /　 <a href="#insights">互动分析</a>　 /　 <a href="#settings">设置与反馈</a></p>
+<p align="center"><a href="#people">粉丝与互关</a>　 /　 <a href="#posts">热帖与对比</a>　 /　 <a href="#checks">帖子检测</a>　 /　 <a href="#insights">互动分析</a>　 /　 <a href="#settings">设置与反馈</a></p>
 
 > 以下截图来自插件的离线演示环境。账号、帖子和数字用来说明功能，不代表真实用户的统计结果。点击图片可放大。
 
@@ -67,8 +67,24 @@ BeyondV 是一款给 X（Twitter）用户的 Chrome 扩展。平时刷时间线�
 | 找时间线以外的选题 | X 全站热帖 | 查看 FeedSieve 公开聚合榜的实时飙升或 24 小时热帖 |
 | 找值得研究的作者 | 最热博主 | 可按中位浏览、破圈力、爆款率或收藏率排序 |
 
+<a id="checks"></a>
+## 03　发帖前后，先检查一遍
+
+打开 **检测**，可以粘贴链接核对指定帖子，也可以检查最近发布的历史帖子，或在写草稿时先看一遍本地风险提示。检测结果分为 **X 官方提示、内容风险、曝光表现** 三栏，并附规则说明和原帖入口。
+
+| 想检查什么 | 入口 | 能确认什么 |
+| --- | --- | --- |
+| 一条指定帖子 | 链接 | 核对链接作者与帖子，显示可读正文范围，并区分无效链接、无权限、已删除、暂不可用、作者不一致和正文截断 |
+| 最近发布的一批帖子 | 历史 | 可选 20、100、500 条或自定义数量，以及近 7、30、90 天或自定义日期；支持停止，未完成时会保留已完成结果并明确标记 |
+| 还没发布的文字 | 草稿 | 默认停止输入约 650 毫秒后自动检查，也可手动检查；高风险内容会显示提醒，但不会自动改写、删除或拦截发布 |
+| 查看以前的检测结果 | 历史记录 | 保留检测时间、路径、摘要、范围和统计；报告历史不保存检测原文 |
+
+草稿只在当前浮窗内存中处理，不写入本地存储、报告历史或备份。只有草稿仍与检测时完全一致，才可以通过「替换草稿」采用建议。
+
+本地规则参考 X 公开推荐与可见性规则，并明确区分本地线索和 X 官方判定。公开算法无法完整复现作者信誉、模型标签和地区政策；报告不代表 X 官方处理结果。
+
 <a id="insights"></a>
-## 03　谁经常和我互动？
+## 04　谁经常和我互动？
 
 打开 **分析 → 互动圈**。图里围绕中心排列的是近期互动对象。下方能分别查看收到和发出的互动，以及回复、引用、提及和转推次数。
 
@@ -86,16 +102,16 @@ BeyondV 是一款给 X（Twitter）用户的 Chrome 扩展。平时刷时间线�
 <a id="install"></a>
 ## 安装与升级
 
-1. 在 [发行版页面](https://github.com/YaYa1025/BeyondV/releases/tag/v0.1.18) 下载 **BeyondV-0.1.18-feedback.zip**。页面下方的两个 `Source code` 文件是源码。
+1. 在 [发行版页面](https://github.com/YaYa1025/BeyondV/releases/tag/v0.2.1) 下载 **BeyondV-0.2.1-local.zip**。页面下方的两个 `Source code` 文件是源码。
 2. 把安装包解压到长期保留的文件夹。打开文件夹，确认能直接看到 `manifest.json`。
-3. 在 Chrome 地址栏输入 `chrome://extensions/`，开启右上角的 **开发者模式**。
-4. 点击 **加载已解压的扩展程序**，选择上一步包含 `manifest.json` 的文件夹。
-5. 登录 [X](https://x.com/) 并刷新时间线。点击 Chrome 工具栏的扩展程序图标，找到 **BeyondV**，可以顺手将它固定到工具栏。
+3. Chrome 在地址栏输入 `chrome://extensions/`，Edge 输入 `edge://extensions/`，开启 **开发者模式**。
+4. 点击 **加载已解压的扩展程序**（Edge 为 **加载解压缩的扩展**），选择上一步包含 `manifest.json` 的文件夹。
+5. 登录 [X](https://x.com/) 并刷新时间线。点击浏览器工具栏的扩展程序图标，找到 **BeyondV**，可以顺手将它固定到工具栏。
 
 **升级前先备份。** 在设置里点 **导出完整备份**，保存好文件。升级后先核对历史名单。需要恢复时，在设置里导入备份，再检查扫描历史和互关记录。
 
 <a id="settings"></a>
-## 04　调整显示，提交反馈
+## 05　调整显示，提交反馈
 
 <p align="center">
   <img src="docs/readme/feedback-settings.png" width="46%" alt="设置右上角的意见反馈入口">
@@ -133,7 +149,7 @@ X 会提前加载还没滚动到的帖子。帖子进入屏幕，显示面积达
 <details>
 <summary><strong>数据保存在哪里？哪些操作会联网？</strong></summary>
 
-帖子、名单、备注和历史记录保存在当前浏览器的扩展存储中。帖子、名单、总数和历史摘要默认保留 90 天，设置里可调整为 1–365 天。
+帖子、名单、备注和历史记录保存在当前浏览器的扩展存储中。帖子、名单、总数、历史摘要和检测报告摘要默认保留 90 天，设置里可调整为 1–365 天。草稿只在当前浮窗内存中处理，不写入本地存储；检测历史不保存原文。
 
 扫描会通过当前登录的 X 页面读取名单和互动记录。公开榜单从 FeedSieve 获取，不附带 X 登录凭据或本机名单。点击意见反馈才会打开飞书，插件不会自动把账号、帖子、名单或版本传给表单。
 
