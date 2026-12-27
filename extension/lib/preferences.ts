@@ -38,13 +38,17 @@ export interface Settings extends Rule {
   fansOn:boolean;
   plain:boolean;
   filtered:boolean;
+  draftAutoCheck:boolean;
+  draftManualCheck:boolean;
+  draftPublishWarning:boolean;
   filters:{name:string;value:Filter}[];
   rules:{name:string;value:Rule}[];
 }
 export function preferences(saved:unknown):Settings {
   const result:Settings={...defaultThresholds,mode:'early',skin:'heat',viewPosition:'labels',unit:'hour',speeds:[1000,5000,10000],showSpeed:true,showViews:true,interactions:true,hoverInfo:true,depth:'visible',source:'',quick:'all',filter:{},
     action:'mark',density:'compact',language:'auto',theme:'auto',days:90,enhance:true,
-    tags:true,stripe:true,badge:true,fansOn:true,plain:false,filtered:false,filters:[],rules:[],
+    tags:true,stripe:true,badge:true,fansOn:true,plain:false,filtered:false,
+    draftAutoCheck:true,draftManualCheck:true,draftPublishWarning:true,filters:[],rules:[],
   };
   if(!object(saved)) return result;
   for(const key of Object.keys(result) as (keyof Settings)[]){

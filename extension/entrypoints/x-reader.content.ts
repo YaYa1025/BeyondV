@@ -7,26 +7,56 @@ import {
   type TransactionKeys,
 } from '../lib/x-client-transaction';
 import {
+  graphqlRequestPlan,
+  normalizeGraphqlBody,
+  type GraphqlEncoding,
+  type GraphqlMethod,
+} from '../lib/x-graphql-request';
+import { parseTweetContent } from '../lib/tweet-content.ts';
+import {
+  buildHistoryCheckReport,
+  checkPost,
+  type CheckPost,
+  type CheckProgress,
+  type HistoryCheckReport,
+  type PostCheckReport,
+} from '../lib/post-check.ts';
+import {
+  createXRequestBudget,
+  isXRequestBudgetError,
+  type XRequestBudget,
+  xRequestBucket,
+} from '../lib/x-request-budget.ts';
+import {
   mergeUsers,
   parseAccountSettings,
   parseHomeTimeline,
+  parseHistoryPage,
+  parseInitialDataOwner,
   parseInitialStateOwner,
   parseInteractionPage,
   parseProfile,
+  parsePostRead,
   parseRestUsers,
   parseRosterPage,
+  parseViewerQuery,
+  interactionVariables,
   queryIds,
   searchTimelineFeatures,
+  tweetResultFeatures,
+  tweetResultFieldToggles,
   userByScreenNameFeatures,
   userListFeatures,
   userListKey,
+  type HistoryPageResult,
   type PageResult,
+  type PostReadResult,
   type ProfileActionResult,
   type ProfileSummary,
   type ScanProgress,
   type ScanResult,
   type InteractionSource,
-  type ObservedTimelineRequest,
+  type XPostRecord,
   type XUser,
 } from '../lib/x-api';
 
@@ -38,7 +68,7 @@ type SessionOwner = {
   handle: string;
   id?: string;
   revision: number;
-  source: 'inline' | 'settings';
+  source: 'inline' | 'settings' | 'viewer';
 };
 type RequestCapture = { routeEpoch: number; sessionRevision: number; timelineEpoch: number };
 type ReplayItem = {
@@ -54,6 +84,9 @@ type ScanContext = {
   session: Captured;
   revision: number;
   controller: AbortController;
+  budget: XRequestBudget;
+  kind?: 'scan' | 'action' | 'check';
+  userStopped?: boolean;
 };
 
 const trustedApiOrigins = new Set(['https://api.x.com', 'https://api.twitter.com']);
@@ -65,7 +98,7 @@ function isXApi(url: string) {
       return parsed.pathname.startsWith('/i/api/') || parsed.pathname.startsWith('/graphql/');
     }
     return trustedApiOrigins.has(parsed.origin) &&
-      parsed.pathname === '/1.1/account/settings.json';
+      (parsed.pathname.startsWith('/graphql/') || parsed.pathname.startsWith('/1.1/'));
   } catch {
     return false;
   }
@@ -144,39 +177,97 @@ function capturedHeaders(auth: string, csrf: string, contentType?: string): Reco
 
 let transactionKeys: TransactionKeys | null = null;
 let transactionKeysTask: Promise<TransactionKeys | null> | null = null;
+let transactionKeysTaskSignal: AbortSignal | null = null;
 
 function resetTransactionKeys() {
   transactionKeys = null;
   transactionKeysTask = null;
+  transactionKeysTaskSignal = null;
 }
 
 async function loadTransactionKeys(scan: ScanContext): Promise<TransactionKeys | null> {
   if (transactionKeys) return transactionKeys;
-  if (transactionKeysTask) return transactionKeysTask;
-  transactionKeysTask = (async () => {
-    const response = await nativeFetch!('/i/jf/', {
-      method: 'GET',
-      credentials: 'include',
-      cache: 'no-store',
-      signal: scan.controller.signal,
-    });
-    if (!response.ok) return null;
-    const shell = parseTransactionShell(await response.text());
-    const onDemand = await nativeFetch!(
-      'https://abs.twimg.com/responsive-web/client-web/ondemand.s.' + shell.onDemandHash + 'a.js',
-      {method: 'GET', credentials: 'omit', cache: 'no-store', signal: scan.controller.signal},
-    );
-    if (!onDemand.ok) return null;
-    transactionKeys = createTransactionKeys(shell, await onDemand.text());
+  if (transactionKeysTask && transactionKeysTaskSignal && !transactionKeysTaskSignal.aborted) {
+    return transactionKeysTask;
+  }
+  const signal = scan.controller.signal;
+  const task = (async () => {
+    const bucket = xRequestBucket('/i/jf/', location.origin);
+    let shell: ReturnType<typeof parseTransactionShell>;
+    for (;;) {
+      assertScan(scan);
+      await scan.budget.acquire(signal, bucket);
+      assertScan(scan);
+      const response = await nativeFetch!('/i/jf/', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        signal,
+      });
+      scan.budget.observe(response.status, response.headers, bucket);
+      assertScan(scan);
+      if (response.status === 429) {
+        await scan.budget.waitForRetry(signal, bucket);
+        continue;
+      }
+      if (response.status < 200 || response.status >= 300) return null;
+      shell = parseTransactionShell(await response.text());
+      break;
+    }
+    const onDemandUrl = 'https://abs.twimg.com/responsive-web/client-web/ondemand.s.' +
+      shell.onDemandHash + 'a.js';
+    const jsBucket = xRequestBucket(onDemandUrl, location.origin);
+    let script = '';
+    for (;;) {
+      assertScan(scan);
+      await scan.budget.acquire(signal, jsBucket);
+      assertScan(scan);
+      const onDemand = await nativeFetch!(onDemandUrl, {
+        method: 'GET',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal,
+      });
+      scan.budget.observe(onDemand.status, onDemand.headers, jsBucket);
+      assertScan(scan);
+      if (onDemand.status === 429) {
+        await scan.budget.waitForRetry(signal, jsBucket);
+        continue;
+      }
+      if (!onDemand.ok) return null;
+      script = await onDemand.text();
+      break;
+    }
+    assertScan(scan);
+    transactionKeys = createTransactionKeys(shell, script);
     return transactionKeys;
-  })().catch(() => null).finally(() => { transactionKeysTask = null; });
-  return transactionKeysTask;
+  })().catch(error => {
+    if (isXRequestBudgetError(error)) throw error;
+    return null;
+  });
+  transactionKeysTask = task;
+  transactionKeysTaskSignal = signal;
+  const clear = () => {
+    if (transactionKeysTask !== task) return;
+    transactionKeysTask = null;
+    transactionKeysTaskSignal = null;
+  };
+  void task.then(clear, clear);
+  return task;
 }
 
-async function searchHeaders(scan: ScanContext, path: string): Promise<Record<string, string> | undefined> {
+async function searchHeaders(
+  scan: ScanContext,
+  path: string,
+  method: GraphqlMethod = 'GET',
+): Promise<Record<string, string> | undefined> {
   const keys = await loadTransactionKeys(scan);
   if (!keys) return undefined;
-  const transactionId = await generateTransactionId(keys, 'GET', path);
+  let pathname = path;
+  try {
+    pathname = new URL(path, location.origin).pathname;
+  } catch {}
+  const transactionId = await generateTransactionId(keys, method, pathname);
   return {
     ...capturedHeaders(scan.session.auth, scan.session.csrf),
     'X-Client-Transaction-Id': transactionId,
@@ -221,9 +312,32 @@ let replay: ReplayItem[] = [];
 let timelineEpoch = 0;
 let timelineAccount = '';
 let activeScan: ScanContext | null = null;
-const observedProfileRequests = new Map<string, { queryId: string; features?: string; fieldToggles?: string }>();
-const observedListRequests = new Map<'followers' | 'following', { queryId: string; features?: string; variables?: string }>();
-const observedInteractionRequests = new Map<InteractionSource, ObservedTimelineRequest>();
+type ObservedGraphqlRequest = {
+  base: string;
+  queryId: string;
+  operation: string;
+  variables: Json;
+  params: Array<[string, string]>;
+  method: 'GET' | 'POST';
+  encoding: 'form' | 'json';
+};
+let observedGraphqlBase = '';
+let observedRestBase = '';
+let observedViewerRequest: ObservedGraphqlRequest | null = null;
+const observedProfileRequests = new Map<string, ObservedGraphqlRequest>();
+const observedListRequests = new Map<'followers' | 'following', ObservedGraphqlRequest>();
+const observedInteractionRequests = new Map<InteractionSource, ObservedGraphqlRequest>();
+const observedTweetRequests = new Map<'result' | 'detail', ObservedGraphqlRequest>();
+
+function clearObservedRequests() {
+  observedGraphqlBase = '';
+  observedRestBase = '';
+  observedViewerRequest = null;
+  observedProfileRequests.clear();
+  observedListRequests.clear();
+  observedInteractionRequests.clear();
+  observedTweetRequests.clear();
+}
 
 function abortScan() {
   return new DOMException('scan-cancelled', 'AbortError');
@@ -240,7 +354,7 @@ function resetOwnerLookup() {
   ownerLookupRevision = 0;
 }
 
-function invalidateSession() {
+function invalidateSession(reason: 'identity-conflict' | 'session' = 'session') {
   const hadSession = capturedSessionReady || sessionOwner !== null;
   activeScan?.controller.abort();
   captured = {auth: '', csrf: ''};
@@ -253,7 +367,8 @@ function invalidateSession() {
   timelineEpoch++;
   timelineAccount = '';
   replay = [];
-  if (hadSession) emit('session-reset', {revision: sessionRevision});
+  clearObservedRequests();
+  if (hadSession) emit('session-reset', {revision: sessionRevision, reason});
 }
 
 function observeCredentials(auth: string, csrf: string) {
@@ -328,7 +443,10 @@ async function requestJson(
 ): Promise<{ status: number; json: unknown; text: string; reset?: number }> {
   if (!nativeFetch) throw Error('X 页面网络接口尚未就绪');
   const retries = method === 'GET' ? 2 : 0;
+  const bucket = xRequestBucket(url, location.origin);
   for (let attempt = 0; ; attempt++) {
+    assertScan(scan);
+    await scan.budget.acquire(scan.controller.signal, bucket);
     assertScan(scan);
     try {
       const response = await nativeFetch(url, {
@@ -340,15 +458,17 @@ async function requestJson(
         ...(body ? {body} : {}),
       });
       assertScan(scan);
+      const rate = scan.budget.observe(response.status, response.headers, bucket);
       const raw = await response.text();
       assertScan(scan);
       return {
         status: response.status,
         json: parseMaybeJson(raw),
         text: raw,
-        reset: Number(response.headers.get('x-rate-limit-reset') ?? 0) * 1000,
+        reset: rate.resetAt ?? undefined,
       };
     } catch (error) {
+      if (isXRequestBudgetError(error)) throw error;
       if (scan.controller.signal.aborted || attempt >= retries) throw error;
       await waitForScan(scan, 300 * (attempt + 1));
     }
@@ -393,10 +513,25 @@ function accountSettingsUrl(url: string) {
   }
 }
 
+function viewerQueryUrl(url: string) {
+  try {
+    const parsed = new URL(url, location.origin);
+    return isXApi(url) && /\/viewerQuery\/?$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+const ownerPriority: Record<SessionOwner['source'], number> = {
+  inline: 1,
+  settings: 2,
+  viewer: 3,
+};
+
 function acceptSessionOwner(
   owner: {handle: string; id?: string},
   revision: number,
-  source: 'inline' | 'settings',
+  source: SessionOwner['source'],
 ): boolean {
   if (!hooksActive() || !capturedSessionReady || revision !== sessionRevision) return false;
   const handle = owner.handle.toLowerCase();
@@ -407,39 +542,47 @@ function acceptSessionOwner(
     revision,
     source,
   };
+  let announce = true;
   if (sessionOwner?.revision === revision) {
-    if (sessionOwner.handle === handle) {
-      if (sessionOwner.id && next.id && sessionOwner.id !== next.id) {
-        invalidateSession();
-        return false;
-      }
-      if (sessionOwner.id || !next.id) return false;
-      sessionOwner = {...sessionOwner, id: next.id, source: next.source};
-    } else if (source === 'settings' && sessionOwner.source === 'inline') {
-      sessionOwner = next;
-      timelineEpoch++;
-      timelineAccount = '';
-      replay = [];
-    } else {
-      invalidateSession();
+    if (sessionOwner.handle !== handle ||
+        (sessionOwner.id && next.id && sessionOwner.id !== next.id)) {
+      invalidateSession('identity-conflict');
       return false;
     }
+    const learnedId = !sessionOwner.id && !!next.id;
+    const preferredSource = ownerPriority[next.source] >= ownerPriority[sessionOwner.source]
+      ? next.source
+      : sessionOwner.source;
+    if (!learnedId && preferredSource === sessionOwner.source) return false;
+    sessionOwner = {
+      ...sessionOwner,
+      ...(learnedId ? {id: next.id} : {}),
+      source: preferredSource,
+    };
+    announce = learnedId;
   } else {
     sessionOwner = next;
   }
-  if (source === 'inline') inlineOwnerEligible = false;
+  if (source !== 'settings') inlineOwnerEligible = false;
   resetOwnerLookup();
-  emit('session-owner', {
-    account: sessionOwner.handle,
-    ...(sessionOwner.id ? {id: sessionOwner.id} : {}),
-    revision,
-  });
+  if (announce) {
+    emit('session-owner', {
+      account: sessionOwner.handle,
+      ...(sessionOwner.id ? {id: sessionOwner.id} : {}),
+      revision,
+    });
+  }
   return true;
 }
 
 function attemptInlineOwner(revision: number) {
   if (!hooksActive() || !capturedSessionReady || revision !== sessionRevision ||
       !inlineOwnerEligible || sessionOwner?.revision === revision) return false;
+  const initialData = (window as {__INITIAL_DATA__?: unknown}).__INITIAL_DATA__;
+  if (initialData && typeof initialData === 'object') {
+    const owner = parseInitialDataOwner(initialData);
+    if (owner) return acceptSessionOwner(owner, revision, 'inline');
+  }
   for (const script of document.scripts) {
     const source = script.textContent ?? '';
     if (source.length > 2_000_000 || !source.includes('window.__INITIAL_STATE__')) continue;
@@ -468,34 +611,130 @@ function scheduleOwnerLookup(revision: number) {
   }, delay);
 }
 
-function observeOperation(url: string) {
+function parseJsonObject(raw: string | null): Json {
+  if (!raw) return {};
   try {
+    const value = JSON.parse(raw);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
+  } catch {
+    return {};
+  }
+}
+
+function graphqlBaseCandidates(preferred?: string): string[] {
+  const bases: string[] = [];
+  for (const base of [preferred, observedGraphqlBase, '/i/api/graphql']) {
+    if (base && !bases.includes(base)) bases.push(base);
+  }
+  return bases;
+}
+
+function restBaseCandidates(): string[] {
+  const bases: string[] = [];
+  if (observedRestBase) bases.push(observedRestBase);
+  if (observedGraphqlBase.startsWith('https://')) {
+    try {
+      const origin = new URL(observedGraphqlBase).origin;
+      if (!bases.includes(origin)) bases.push(origin);
+    } catch {}
+  }
+  if (!bases.includes('')) bases.push('');
+  return bases;
+}
+
+function restUrl(base: string, path: string) {
+  return (base || '') + (base ? '/1.1/' : '/i/api/1.1/') + path;
+}
+
+async function requestGraphql(
+  scan: ScanContext,
+  base: string,
+  queryId: string,
+  operation: string,
+  params: URLSearchParams,
+  variables: Json,
+  method: GraphqlMethod = 'GET',
+  cache?: RequestCache,
+  encoding: GraphqlEncoding = 'form',
+) {
+  const plan = graphqlRequestPlan(
+    base,
+    queryId,
+    operation,
+    params,
+    variables,
+    method,
+    encoding,
+  );
+  return requestJson(
+    scan,
+    plan.url,
+    plan.method,
+    plan.body,
+    plan.contentType,
+    cache,
+  );
+}
+
+function observeOperation(url: string, body?: unknown, requestMethod = 'GET') {
+  try {
+    if (!isXApi(url)) return;
     const parsed = new URL(url, location.origin);
-    if (parsed.origin !== location.origin) return;
-    const match = parsed.pathname.match(/\/graphql\/([^/]+)\/([^/?]+)/);
-    if (!match) return;
-    const operation = match[2];
-    const features = parsed.searchParams.get('features') ?? undefined;
-    const variablesRaw = parsed.searchParams.get('variables') ?? undefined;
-    if (operation === 'UserByScreenName') {
-      const variables = JSON.parse(variablesRaw ?? '{}') as {screen_name?: string};
-      const account = typeof variables.screen_name === 'string' ? variables.screen_name.toLowerCase() : '';
-      if (account && match[1]) observedProfileRequests.set(account, {
-        queryId: match[1],
-        features,
-        fieldToggles: parsed.searchParams.get('fieldToggles') ?? undefined,
-      });
+    const match = parsed.pathname.match(/^(.*\/graphql)\/([^/]+)\/([^/?]+)/);
+    if (!match) {
+      if (/\/1\.1\//.test(parsed.pathname)) {
+        observedRestBase = parsed.origin === location.origin ? '' : parsed.origin;
+      }
+      return;
+    }
+    const base = parsed.origin === location.origin
+      ? match[1]!
+      : parsed.origin + match[1]!;
+    observedGraphqlBase = base;
+    const queryId = match[2]!;
+    const operation = match[3]!;
+    const params = new URLSearchParams();
+    for (const [key, value] of parsed.searchParams) params.set(key, value);
+    const bodyInfo = normalizeGraphqlBody(body);
+    const bodyParams = bodyInfo?.params;
+    if (bodyParams) {
+      for (const [key, value] of bodyParams) {
+        if (['variables', 'features', 'fieldToggles', 'queryId', 'operationName'].includes(key)) {
+          params.set(key, value);
+        }
+      }
+    }
+    const method = requestMethod.toUpperCase() === 'POST' ? 'POST' : 'GET';
+    const variables = parseJsonObject(params.get('variables'));
+    const record: ObservedGraphqlRequest = {
+      base,
+      queryId,
+      operation,
+      variables,
+      params: [...params.entries()],
+      method,
+      encoding: bodyInfo?.encoding ?? 'form',
+    };
+    if (operation === 'viewerQuery') {
+      observedViewerRequest = record;
+    } else if (operation === 'UserByScreenName') {
+      const raw = variables.screenName ?? variables.screen_name;
+      const account = typeof raw === 'string' ? raw.toLowerCase() : '';
+      if (/^[a-z0-9_]{1,15}$/.test(account)) observedProfileRequests.set(account, record);
     } else if (operation === 'Followers' || operation === 'Following') {
-      const side = operation === 'Followers' ? 'followers' : 'following';
-      if (match[1]) observedListRequests.set(side, {queryId: match[1], features, variables: variablesRaw});
-    } else if (operation === 'UserRepliesTimeline' && match[1]) {
-      observedInteractionRequests.set('replies', {queryId: match[1], features, variables: variablesRaw});
-    } else if (operation === 'UserOriginalsTimeline' && match[1]) {
-      observedInteractionRequests.set('originals', {queryId: match[1], features, variables: variablesRaw});
-    } else if (operation === 'NotificationsTimeline' && match[1]) {
-      observedInteractionRequests.set('mentions', {queryId: match[1], features, variables: variablesRaw});
-    } else if (operation === 'SearchTimeline' && match[1]) {
-      observedInteractionRequests.set('search', {queryId: match[1], features, variables: variablesRaw});
+      observedListRequests.set(operation === 'Followers' ? 'followers' : 'following', record);
+    } else if (operation === 'UserRepliesTimeline') {
+      observedInteractionRequests.set('replies', record);
+    } else if (operation === 'UserOriginalsTimeline') {
+      observedInteractionRequests.set('originals', record);
+    } else if (operation === 'NotificationsTimeline') {
+      observedInteractionRequests.set('mentions', record);
+    } else if (operation === 'SearchTimeline') {
+      observedInteractionRequests.set('search', record);
+    } else if (operation === 'TweetResultByRestId') {
+      observedTweetRequests.set('result', record);
+    } else if (operation === 'TweetDetail') {
+      observedTweetRequests.set('detail', record);
     }
   } catch {}
 }
@@ -534,7 +773,25 @@ function installHooks() {
               csrf: initHeaders.csrf || requestHeaders.csrf,
             });
           }
-          observeOperation(url);
+          const method = String(
+            init?.method ?? (first instanceof Request ? first.method : 'GET'),
+          ).toUpperCase();
+          let bodyTask: Promise<string | undefined> | undefined;
+          if (first instanceof Request && init?.body === undefined &&
+              method !== 'GET' && method !== 'HEAD') {
+            try {
+              bodyTask = first.clone().text().catch(() => undefined);
+            } catch {}
+          }
+          if (bodyTask) {
+            void bodyTask.then(body => {
+              if (body !== undefined && hooksActive() && epoch === captureEpoch) {
+                observeOperation(url, body, method);
+              }
+            });
+          } else {
+            observeOperation(url, init?.body, method);
+          }
           if (capturedSessionReady) {
             capture = {routeEpoch: epoch, sessionRevision, timelineEpoch};
           }
@@ -549,6 +806,12 @@ function installHooks() {
               if (sessionValid(activeCapture) && activeCapture.timelineEpoch === timelineEpoch) {
                 replayTimeline(json, url, activeCapture);
               }
+            }).catch(() => undefined);
+          } else if (viewerQueryUrl(url)) {
+            void response.clone().json().then(json => {
+              if (!sessionValid(activeCapture)) return;
+              const owner = parseViewerQuery(json);
+              if (owner) acceptSessionOwner(owner, activeCapture.sessionRevision, 'viewer');
             }).catch(() => undefined);
           } else if (accountSettingsUrl(url)) {
             void response.clone().json().then(json => {
@@ -578,6 +841,7 @@ function installHooks() {
     const xhr = this as XMLHttpRequest & {
       __beyondvUrl?: string;
       __beyondvEpoch?: number;
+      __beyondvMethod?: string;
       __beyondvAuth?: string;
       __beyondvCsrf?: string;
       __beyondvHeaders?: Record<string, string>;
@@ -586,6 +850,7 @@ function installHooks() {
     if (!hooksActive() || !isXApi(String(url))) {
       xhr.__beyondvUrl = undefined;
       xhr.__beyondvEpoch = undefined;
+      xhr.__beyondvMethod = undefined;
       xhr.__beyondvAuth = undefined;
       xhr.__beyondvCsrf = undefined;
       xhr.__beyondvHeaders = undefined;
@@ -594,6 +859,7 @@ function installHooks() {
     }
     xhr.__beyondvUrl = String(url);
     xhr.__beyondvEpoch = captureEpoch;
+    xhr.__beyondvMethod = String(method).toUpperCase();
     xhr.__beyondvAuth = '';
     xhr.__beyondvCsrf = '';
     xhr.__beyondvHeaders = {};
@@ -626,6 +892,7 @@ function installHooks() {
     const xhr = this as XMLHttpRequest & {
       __beyondvUrl?: string;
       __beyondvEpoch?: number;
+      __beyondvMethod?: string;
       __beyondvAuth?: string;
       __beyondvCsrf?: string;
       __beyondvHeaders?: Record<string, string>;
@@ -640,6 +907,7 @@ function installHooks() {
       } else {
         observeHeaderValues({auth: xhr.__beyondvAuth ?? '', csrf: xhr.__beyondvCsrf ?? ''});
       }
+      observeOperation(url, args[0], xhr.__beyondvMethod ?? 'GET');
       if (capturedSessionReady) {
         capture = {routeEpoch: epoch, sessionRevision, timelineEpoch};
       }
@@ -653,6 +921,9 @@ function installHooks() {
           if (!json) return;
           if (timelineUrl(url)) {
             if (current.timelineEpoch === timelineEpoch) replayTimeline(json, url, current);
+          } else if (viewerQueryUrl(url)) {
+            const owner = parseViewerQuery(json);
+            if (owner) acceptSessionOwner(owner, current.sessionRevision, 'viewer');
           } else if (accountSettingsUrl(url)) {
             const owner = parseAccountSettings(json);
             if (owner) acceptSessionOwner(owner, current.sessionRevision, 'settings');
@@ -677,35 +948,72 @@ async function graphqlProfile(
   cache?: RequestCache,
 ): Promise<ProfileSummary | null> {
   const observed = observedProfileRequests.get(account.toLowerCase());
-  const attempts: Array<{queryId: string; features: string; fieldToggles?: string}> = [];
-  if (observed) attempts.push({
-    queryId: observed.queryId,
-    features: observed.features ?? JSON.stringify(userByScreenNameFeatures),
-    ...(observed.fieldToggles ? {fieldToggles: observed.fieldToggles} : {}),
-  });
-  const liveFallback = JSON.stringify(userByScreenNameFeatures);
-  for (const queryId of [queryIds.userByScreenName, queryIds.userByScreenNameFallback]) {
-    if (attempts.some(item => item.queryId === queryId)) continue;
+  const attempts: Array<{
+    base: string;
+    queryId: string;
+    params: URLSearchParams;
+    variables: Json;
+    method: GraphqlMethod;
+    encoding: GraphqlEncoding;
+  }> = [];
+  if (observed) {
+    const variables: Json = { ...observed.variables };
+    if ('screenName' in variables) variables.screenName = account;
+    if ('screen_name' in variables) variables.screen_name = account;
+    if (!('screenName' in variables) && !('screen_name' in variables)) variables.screen_name = account;
     attempts.push({
-      queryId,
-      features: liveFallback,
-      fieldToggles: JSON.stringify({withPayments: false, withAuxiliaryUserLabels: true}),
+      base: observed.base,
+      queryId: observed.queryId,
+      params: new URLSearchParams(observed.params),
+      variables,
+      method: observed.method,
+      encoding: observed.encoding,
     });
   }
+  const queryIdList = [
+    queryIds.userByScreenName,
+    queryIds.userByScreenNameFallback,
+    queryIds.userByScreenNameLegacy,
+  ];
+  for (const base of graphqlBaseCandidates(observed?.base)) {
+    for (const queryId of queryIdList) {
+      if (observed && base === observed.base && queryId === observed.queryId) continue;
+      attempts.push({
+        base,
+        queryId,
+        params: new URLSearchParams({
+          features: JSON.stringify(userByScreenNameFeatures),
+          fieldToggles: JSON.stringify({withPayments: false, withAuxiliaryUserLabels: true}),
+        }),
+        variables: {screen_name: account, withGrokTranslatedBio: true},
+        method: 'GET',
+        encoding: 'form',
+      });
+    }
+  }
   for (const attempt of attempts) {
-    const params = new URLSearchParams({
-      variables: JSON.stringify({screen_name: account, withGrokTranslatedBio: true}),
-      features: attempt.features,
-      ...(attempt.fieldToggles ? {fieldToggles: attempt.fieldToggles} : {}),
-    });
-    const response = await requestJson(
-      scan,
-      '/i/api/graphql/' + attempt.queryId + '/UserByScreenName?' + params.toString(),
-      'GET',
-      undefined,
-      undefined,
-      cache,
-    );
+    let response: { status: number; json: unknown; text: string; reset?: number };
+    try {
+      response = await requestGraphql(
+        scan,
+        attempt.base,
+        attempt.queryId,
+        'UserByScreenName',
+        attempt.params,
+        attempt.variables,
+        attempt.method,
+        cache,
+        attempt.encoding,
+      );
+    } catch (error) {
+      if (isXRequestBudgetError(error)) throw error;
+      if (scan.controller.signal.aborted) throw error;
+      continue;
+    }
+    if (response.status === 429) {
+      await scan.budget.waitForRetry(scan.controller.signal);
+      continue;
+    }
     if (response.status >= 200 && response.status < 300) {
       const profile = parseProfile(response.json);
       if (profile) return profile;
@@ -730,9 +1038,25 @@ async function fetchRestPage(scan: ScanContext, side: 'followers' | 'following',
     : side === 'followers'
       ? ['followers/list.json']
       : ['friends/following/list.json', 'friends/list.json'];
-  let response = await requestJson(scan, '/i/api/1.1/' + endpoints[0]! + '?' + query.toString());
-  for (let index = 1; index < endpoints.length && (response.status < 200 || response.status >= 300); index++) {
-    response = await requestJson(scan, '/i/api/1.1/' + endpoints[index]! + '?' + query.toString());
+  const bases = restBaseCandidates();
+  let response: { status: number; json: unknown; text: string; reset?: number } | null = null;
+  search: for (const item of endpoints) {
+    for (const base of bases) {
+      let current;
+      try {
+        current = await requestJson(scan, restUrl(base, item) + '?' + query.toString());
+      } catch (error) {
+        if (isXRequestBudgetError(error)) throw error;
+        if (scan.controller.signal.aborted) throw error;
+        continue;
+      }
+      response = current;
+      if (current.status === 429 ||
+          (current.status >= 200 && current.status < 300)) break search;
+    }
+  }
+  if (!response) {
+    return {items: [], next: cursor, complete: false, reason: 'http-0'};
   }
   if (response.status === 429) {
     const reset = response.reset ?? 0;
@@ -748,13 +1072,42 @@ async function fetchGraphqlPage(scan: ScanContext, side: 'followers' | 'followin
   const op = userListKey(side);
   const observed = observedListRequests.get(side);
   const id = observed?.queryId || (side === 'followers' ? queryIds.followers : queryIds.following);
-  const variables: Json = {userId, count: 100, includePromotedContent: false, withGrokTranslatedBio: true};
+  const variables: Json = observed
+    ? { ...observed.variables }
+    : {userId, count: 100, includePromotedContent: false, withGrokTranslatedBio: true};
+  if ('userId' in variables) variables.userId = userId;
+  if ('screenName' in variables) variables.screenName = scan.account;
+  if (!('userId' in variables) && !('screenName' in variables)) variables.userId = userId;
   if (cursor && cursor !== '-1') variables.cursor = cursor;
-  const query = new URLSearchParams({
-    variables: JSON.stringify(variables),
-    features: observed?.features || JSON.stringify(userListFeatures),
-  });
-  const response = await requestJson(scan, '/i/api/graphql/' + id + '/' + op + '?' + query.toString());
+  else delete variables.cursor;
+  const params = new URLSearchParams(observed?.params ?? []);
+  if (!params.has('features')) params.set('features', JSON.stringify(userListFeatures));
+  let response: { status: number; json: unknown; text: string; reset?: number } | null = null;
+  for (const base of graphqlBaseCandidates(observed?.base)) {
+    let current: { status: number; json: unknown; text: string; reset?: number };
+    try {
+      current = await requestGraphql(
+        scan,
+        base,
+        id,
+        op,
+        params,
+        variables,
+        observed?.method ?? 'GET',
+        undefined,
+        observed?.encoding ?? 'form',
+      );
+    } catch (error) {
+      if (isXRequestBudgetError(error)) throw error;
+      if (scan.controller.signal.aborted) throw error;
+      continue;
+    }
+    response = current;
+    if (current.status === 429 || (current.status >= 200 && current.status < 300)) break;
+  }
+  if (!response) {
+    return {items: [], next: cursor, complete: false, reason: 'http-0'};
+  }
   if (response.status === 429) {
     const reset = response.reset ?? 0;
     return {items: [], next: cursor, complete: false, reason: reset > Date.now() ? `rate-limit:${reset}` : 'rate-limit'};
@@ -781,6 +1134,7 @@ async function readInteractions(
   const cutoff = Date.now() - 30 * 86_400_000;
   const maxPages = 40;
   const maxEvents = 6000;
+  let budgetError = '';
 
   const readSource = async (
     source: InteractionSource,
@@ -798,6 +1152,7 @@ async function readInteractions(
     let pages = 0;
     let ok = false;
     let eventLimitReached = false;
+    let rateLimitRetries = 0;
     while (pages < maxPages) {
       assertScan(scan);
       emit('progress', cleanProgress(
@@ -807,55 +1162,110 @@ async function readInteractions(
               : '读取搜索互动',
         events.length,
       ));
-      const vars: Json = { ...variables };
+      const vars = interactionVariables(source, variables, observed?.variables, self);
       if (cursor) vars.cursor = cursor;
-      const query = new URLSearchParams({
-        variables: JSON.stringify(vars),
-        features: observed?.features || JSON.stringify(fallbackFeatures),
-      });
-      const requestUrl = '/i/api/graphql/' + queryId + '/' + operation + '?' + query.toString();
+      else delete vars.cursor;
+      const fullParams = new URLSearchParams(observed?.params ?? []);
+      if (!fullParams.has('features')) fullParams.set('features', JSON.stringify(fallbackFeatures));
+      const base = observed?.base || graphqlBaseCandidates()[0]!;
+      const method = observed?.method ?? 'GET';
+      const encoding = observed?.encoding ?? 'form';
+      const plan = graphqlRequestPlan(
+        base,
+        queryId,
+        operation,
+        fullParams,
+        vars,
+        method,
+        encoding,
+      );
       let response: {status: number; json: unknown; text: string; reset?: number};
       if (source === 'search') {
-        const requestPath = requestUrl.split('?')[0]!;
-        const searchAuth = await searchHeaders(scan, requestPath);
+        let searchAuth: Record<string, string> | undefined;
+        try {
+          searchAuth = await searchHeaders(scan, plan.url, plan.method);
+        } catch (error) {
+          if (isXRequestBudgetError(error)) {
+            budgetError = error.message;
+            break;
+          }
+          throw error;
+        }
         if (!searchAuth || !nativeFetch) {
           errors.push('search:signature-unavailable');
           break;
         }
+        const bucket = xRequestBucket(plan.url, location.origin);
         try {
-          const rawResponse = await nativeFetch(requestUrl, {
-            method: 'GET',
+          await scan.budget.acquire(scan.controller.signal, bucket);
+          assertScan(scan);
+          const rawResponse = await nativeFetch(plan.url, {
+            method: plan.method,
             credentials: 'include',
-            headers: searchAuth,
+            headers: plan.contentType
+              ? {...searchAuth, 'Content-Type': plan.contentType}
+              : searchAuth,
             signal: scan.controller.signal,
             cache: 'no-store',
+            ...(plan.body !== undefined ? {body: plan.body} : {}),
           });
           assertScan(scan);
+          const rate = scan.budget.observe(rawResponse.status, rawResponse.headers, bucket);
           const raw = await rawResponse.text();
           assertScan(scan);
           response = {
             status: rawResponse.status,
             json: parseMaybeJson(raw),
             text: raw,
-            reset: Number(rawResponse.headers.get('x-rate-limit-reset') ?? 0) * 1000,
+            reset: rate.resetAt ?? undefined,
           };
         } catch (error) {
+          if (isXRequestBudgetError(error)) {
+            budgetError = error.message;
+            break;
+          }
           if (scan.controller.signal.aborted || !hooksActive()) throw error;
           errors.push('search:network');
           break;
         }
       } else {
-        response = await requestJson(
-          scan,
-          requestUrl,
-          'GET',
-          undefined,
-          undefined,
-          undefined,
-        );
+        try {
+          response = await requestJson(
+            scan,
+            plan.url,
+            plan.method,
+            plan.body,
+            plan.contentType,
+            undefined,
+          );
+        } catch (error) {
+          if (isXRequestBudgetError(error)) {
+            budgetError = error.message;
+            break;
+          }
+          throw error;
+        }
       }
       assertScan(scan);
-      if (response.status === 429 || response.status < 200 || response.status >= 300) {
+      if (response.status === 429) {
+        if (rateLimitRetries < 2) {
+          rateLimitRetries++;
+          try {
+            await scan.budget.waitForRetry(scan.controller.signal);
+          } catch (error) {
+            if (isXRequestBudgetError(error)) {
+              budgetError = error.message;
+              break;
+            }
+            throw error;
+          }
+          assertScan(scan);
+          continue;
+        }
+        errors.push(source + ':rate-limit');
+        break;
+      }
+      if (response.status < 200 || response.status >= 300) {
         errors.push(source + ':http-' + response.status);
         break;
       }
@@ -869,6 +1279,7 @@ async function readInteractions(
         break;
       }
       ok = true;
+      rateLimitRetries = 0;
       let fresh = 0;
       let expired = false;
       for (const event of page.events) {
@@ -906,39 +1317,49 @@ async function readInteractions(
     return events.length - before;
   };
 
-  await readSource('replies', 'UserRepliesTimeline', queryIds.userReplies, {
-    userId: self.id,
-    count: 20,
-    includePromotedContent: true,
-    withCommunity: true,
-    withVoice: true,
-  }, userListFeatures);
-  await readSource('originals', 'UserOriginalsTimeline', queryIds.userOriginals, {
-    userId: self.id,
-    screenName: self.handle,
-    count: 60,
-    includePromotedContent: true,
-    withQuickPromoteEligibilityTweetFields: true,
-    withVoice: true,
-  }, userListFeatures);
-  await readSource('mentions', 'NotificationsTimeline', queryIds.notifications, {
-    timeline_type: 'Mentions',
-    count: 20,
-  }, userListFeatures);
-  await readSource('search', 'SearchTimeline', queryIds.search, {
-    rawQuery: '(to:' + self.handle + ' OR @' + self.handle + ') -from:' + self.handle,
-    count: 20,
-    querySource: 'typed_query',
-    product: 'Latest',
-    withGrokTranslatedBio: false,
-    withQuickPromoteEligibilityTweetFields: false,
-  }, searchTimelineFeatures);
+  if (!budgetError) {
+    await readSource('replies', 'UserRepliesTimeline', queryIds.userReplies, {
+      userId: self.id,
+      count: 20,
+      includePromotedContent: true,
+      withCommunity: true,
+      withVoice: true,
+    }, userListFeatures);
+  }
+  if (!budgetError) {
+    await readSource('originals', 'UserOriginalsTimeline', queryIds.userOriginals, {
+      userId: self.id,
+      screenName: self.handle,
+      count: 60,
+      includePromotedContent: true,
+      withQuickPromoteEligibilityTweetFields: true,
+      withVoice: true,
+    }, userListFeatures);
+  }
+  if (!budgetError) {
+    await readSource('mentions', 'NotificationsTimeline', queryIds.notifications, {
+      timeline_type: 'Mentions',
+      count: 20,
+    }, userListFeatures);
+  }
+  if (!budgetError) {
+    await readSource('search', 'SearchTimeline', queryIds.search, {
+      rawQuery: '(to:' + self.handle + ' OR @' + self.handle + ') -from:' + self.handle,
+      count: 20,
+      querySource: 'typed_query',
+      product: 'Latest',
+      withGrokTranslatedBio: false,
+      withQuickPromoteEligibilityTweetFields: false,
+    }, searchTimelineFeatures);
+  }
   const uniqueSources = [...new Set(sources)];
-  const complete = uniqueSources.length === 4 && errors.length === 0;
+  const complete = !budgetError && uniqueSources.length === 4 && errors.length === 0;
   const rawError = errors.length ? errors.join('; ') : '';
   const error = complete
     ? ''
-    : rawError.includes('search:signature-unavailable')
+    : budgetError
+      ? budgetError
+      : rawError.includes('search:signature-unavailable')
       ? '\u4e92\u52a8\u641c\u7d22\u6765\u6e90\u4e0d\u53ef\u7528\uff0c\u4e92\u52a8\u6570\u636e\u4e0d\u5b8c\u6574'
       : rawError.includes(':truncated')
         ? '\u4e92\u52a8\u8bb0\u5f55\u8d85\u8fc7\u8bfb\u53d6\u4e0a\u9650\uff0c\u4e92\u52a8\u6570\u636e\u4e0d\u5b8c\u6574'
@@ -964,7 +1385,7 @@ async function readSide(
   target: number,
   mode: 'rest' | 'graphql',
   endpoint?: string,
-): Promise<{items: XUser[]; complete: boolean; error?: string}> {
+): Promise<{items: XUser[]; complete: boolean; error?: string; budgetStopped?: boolean}> {
   const users = new Map<string, XUser>();
   let cursor = mode === 'rest' ? '-1' : '';
   let pages = 0;
@@ -974,25 +1395,46 @@ async function readSide(
   while (pages < 80) {
     assertScan(scan);
     emit('progress', cleanProgress(label, users.size, target));
-    const page = mode === 'rest'
-      ? await fetchRestPage(scan, side, userId, cursor, endpoint)
-      : await fetchGraphqlPage(scan, side, userId, cursor);
+    let page: PageResult<XUser>;
+    try {
+      page = mode === 'rest'
+        ? await fetchRestPage(scan, side, userId, cursor, endpoint)
+        : await fetchGraphqlPage(scan, side, userId, cursor);
+    } catch (error) {
+      if (!isXRequestBudgetError(error)) throw error;
+      return {
+        items: [...users.values()],
+        complete: false,
+        error: error.message,
+        budgetStopped: true,
+      };
+    }
     assertScan(scan);
     const reason = String(page.reason ?? '');
     if (reason.startsWith('rate-limit')) {
-      const reset = Number(reason.split(':')[1] ?? 0);
       if (rateLimitRetries < 2) {
         rateLimitRetries++;
-        if (reset > Date.now()) {
-          emit('progress', cleanProgress(label + ' · X 限流，稍后继续', users.size, target));
-          await waitForScan(scan, Math.min(20_000, Math.max(1_000, reset - Date.now() + 500)));
-        } else {
-          await waitForScan(scan, 1200 * rateLimitRetries);
+        emit('progress', cleanProgress(label + ' · X 限流，等待恢复', users.size, target));
+        try {
+          await scan.budget.waitForRetry(scan.controller.signal);
+        } catch (error) {
+          if (!isXRequestBudgetError(error)) throw error;
+          return {
+            items: [...users.values()],
+            complete: false,
+            error: error.message,
+            budgetStopped: true,
+          };
         }
         assertScan(scan);
         continue;
       }
-      return {items: [...users.values()], complete: false, error: 'X 限流，重试后仍未恢复'};
+      return {
+        items: [...users.values()],
+        complete: false,
+        error: 'X 限流，重试后仍未恢复',
+        budgetStopped: true,
+      };
     }
     const before = users.size;
     for (const user of page.items) {
@@ -1025,20 +1467,659 @@ async function readSide(
   return {items: [...users.values()], complete: false, error: '分页过多'};
 }
 
-function verifyScanIdentity(
+async function fetchViewerOwner(scan: ScanContext): Promise<SessionOwner | null> {
+  const observed = observedViewerRequest;
+  const attempts: Array<{
+    base: string;
+    queryId: string;
+    params: URLSearchParams;
+    variables: Json;
+    method: GraphqlMethod;
+    encoding: GraphqlEncoding;
+  }> = [];
+  if (observed) {
+    attempts.push({
+      base: observed.base,
+      queryId: observed.queryId,
+      params: new URLSearchParams(observed.params),
+      variables: { ...observed.variables },
+      method: observed.method,
+      encoding: observed.encoding,
+    });
+  }
+  for (const base of graphqlBaseCandidates(observed?.base)) {
+    for (const queryId of [...new Set([queryIds.viewerQuery, queryIds.viewerQueryFallback])]) {
+      if (observed && base === observed.base && queryId === observed.queryId) continue;
+      attempts.push({
+        base,
+        queryId,
+        params: new URLSearchParams({variables: '{}', features: '{}'}),
+        variables: {},
+        method: 'GET',
+        encoding: 'form',
+      });
+    }
+  }
+  for (const attempt of attempts) {
+    let response: { status: number; json: unknown; text: string; reset?: number };
+    try {
+      response = await requestGraphql(
+        scan,
+        attempt.base,
+        attempt.queryId,
+        'viewerQuery',
+        attempt.params,
+        attempt.variables,
+        attempt.method,
+        undefined,
+        attempt.encoding,
+      );
+    } catch (error) {
+      if (isXRequestBudgetError(error) || scan.controller.signal.aborted) throw error;
+      continue;
+    }
+    if (response.status === 429) {
+      await scan.budget.waitForRetry(scan.controller.signal);
+      continue;
+    }
+    if (response.status < 200 || response.status >= 300) continue;
+    const owner = parseViewerQuery(response.json);
+    if (!owner) continue;
+    acceptSessionOwner(owner, scan.revision, 'viewer');
+    return sessionOwner?.revision === scan.revision ? sessionOwner : null;
+  }
+  return null;
+}
+
+async function verifyScanIdentity(
   scan: ScanContext,
   account: string,
-): {ok: true; id?: string} | {ok: false; error: string} {
-  assertScan(scan);
-  if (!sessionOwner || sessionOwner.revision !== scan.revision) attemptInlineOwner(scan.revision);
-  const known = sessionOwner?.revision === scan.revision ? sessionOwner : null;
-  if (known) {
-    if (known.handle !== account.toLowerCase()) {
-      return {ok: false, error: '当前登录账号与页面账号不一致，已中止扫描'};
+): Promise<{ok: true; id?: string} | {ok: false; error: string}> {
+  let viewerAttempted = false;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    assertScan(scan);
+    if (!sessionOwner || sessionOwner.revision !== scan.revision) attemptInlineOwner(scan.revision);
+    const known = sessionOwner?.revision === scan.revision ? sessionOwner : null;
+    if (known) {
+      if (known.handle !== account.toLowerCase()) {
+        return {ok: false, error: '当前登录账号与页面账号不一致，已中止扫描'};
+      }
+      if (known.source !== 'viewer' && observedViewerRequest && !viewerAttempted) {
+        viewerAttempted = true;
+        const owner = await fetchViewerOwner(scan);
+        assertScan(scan);
+        if (owner) {
+          if (owner.handle !== account.toLowerCase()) {
+            return {ok: false, error: '当前登录账号与页面账号不一致，已中止扫描'};
+          }
+          return {ok: true, ...(owner.id ? {id: owner.id} : {})};
+        }
+      }
+      return {ok: true, ...(known.id ? {id: known.id} : {})};
     }
-    return {ok: true, ...(known.id ? {id: known.id} : {})};
+    if (attempt === 2 && !viewerAttempted) {
+      viewerAttempted = true;
+      const owner = await fetchViewerOwner(scan);
+      if (owner) continue;
+    }
+    await waitForScan(scan, 150);
   }
   return {ok: false, error: '无法确认当前登录账号，请刷新 X 页面后重试'};
+}
+
+type CheckRunError = {
+  ok: false;
+  status:
+    | 'invalid'
+    | 'busy'
+    | 'identity'
+    | 'not-found'
+    | 'forbidden'
+    | 'author-mismatch'
+    | 'unavailable'
+    | 'aborted'
+    | 'budget';
+  error: string;
+};
+type PostCheckRun = {ok: true; report: PostCheckReport; truncated: boolean; notice?: string} | CheckRunError;
+type HistoryCheckRun = {ok: true; report: HistoryCheckReport; stopped: boolean} | CheckRunError;
+type GraphqlAttempt = {
+  base: string;
+  queryId: string;
+  operation: string;
+  params: Array<[string, string]>;
+  variables: Json;
+  method: GraphqlMethod;
+  encoding: GraphqlEncoding;
+};
+
+function checkTextKind(post: CheckPost): 'full' | 'excerpt' | 'unavailable' {
+  const kind = post.content?.textKind;
+  if (kind === 'full' || kind === 'excerpt' || kind === 'unavailable') return kind;
+  return post.content?.text ? 'full' : 'unavailable';
+}
+
+function checkCounts(posts: CheckPost[]): Omit<CheckProgress, 'phase' | 'target' | 'skipped' | 'failed' | 'remaining'> {
+  let full = 0;
+  let excerpt = 0;
+  let unavailable = 0;
+  for (const post of posts) {
+    const kind = checkTextKind(post);
+    if (kind === 'full') full++;
+    else if (kind === 'excerpt') excerpt++;
+    else unavailable++;
+  }
+  const read = posts.length;
+  return {
+    read,
+    checked: full + excerpt,
+    full,
+    excerpt,
+    unavailable,
+  };
+}
+
+function emitCheckProgress(phase: string, progress: Omit<Partial<CheckProgress>, 'phase'>): void {
+  const out: CheckProgress = {phase: phase.slice(0, 40)};
+  for (const key of [
+    'target', 'read', 'checked', 'full', 'excerpt', 'unavailable', 'skipped', 'failed', 'remaining',
+  ] as const) {
+    const value = progress[key];
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) out[key] = value;
+  }
+  emit('check-progress', out);
+}
+
+function tweetReadAttempts(postId: string): GraphqlAttempt[] {
+  const attempts: GraphqlAttempt[] = [];
+  const seen = new Set<string>();
+  const add = (attempt: typeof attempts[number]) => {
+    const key = attempt.base + '|' + attempt.queryId + '|' + attempt.operation;
+    if (seen.has(key)) return;
+    seen.add(key);
+    attempts.push(attempt);
+  };
+  const addObserved = (kind: 'result' | 'detail') => {
+    const observed = observedTweetRequests.get(kind);
+    if (!observed) return;
+    const variables: Json = { ...observed.variables };
+    if (kind === 'result') {
+      variables.tweetId = postId;
+      delete variables.focalTweetId;
+    } else {
+      variables.focalTweetId = postId;
+      delete variables.tweetId;
+    }
+    const params = new URLSearchParams(observed.params);
+    if (!params.has('features')) params.set('features', JSON.stringify(tweetResultFeatures));
+    if (!params.has('fieldToggles')) params.set('fieldToggles', JSON.stringify(tweetResultFieldToggles));
+    add({
+      base: observed.base,
+      queryId: observed.queryId,
+      operation: observed.operation,
+      params: [...params.entries()],
+      variables,
+      method: observed.method,
+      encoding: observed.encoding,
+    });
+  };
+  addObserved('result');
+  addObserved('detail');
+  const params: Array<[string, string]> = [
+    ['features', JSON.stringify(tweetResultFeatures)],
+    ['fieldToggles', JSON.stringify(tweetResultFieldToggles)],
+  ];
+  for (const base of graphqlBaseCandidates()) {
+    add({
+      base,
+      queryId: queryIds.tweetResultByRestId,
+      operation: 'TweetResultByRestId',
+      params,
+      variables: {
+        tweetId: postId,
+        withCommunity: false,
+        includePromotedContent: false,
+        withVoice: false,
+      },
+      method: 'GET',
+      encoding: 'form',
+    });
+    add({
+      base,
+      queryId: queryIds.tweetDetail,
+      operation: 'TweetDetail',
+      params,
+      variables: {
+        focalTweetId: postId,
+        with_rux_injections: false,
+        includePromotedContent: true,
+        withCommunity: true,
+        withQuickPromoteEligibilityTweetFields: true,
+        withBirdwatchNotes: false,
+        withVoice: true,
+        withV2Timeline: true,
+      },
+      method: 'GET',
+      encoding: 'form',
+    });
+  }
+  return attempts;
+}
+
+async function fetchPostRead(scan: ScanContext, postId: string): Promise<PostReadResult> {
+  let last: PostReadResult = {status: 'unavailable', error: '无法读取该帖子，请确认链接有效且当前账号有权查看'};
+  for (const attempt of tweetReadAttempts(postId)) {
+    assertScan(scan);
+    let response: {status: number; json: unknown; text: string; reset?: number};
+    while (true) {
+      try {
+        response = await requestGraphql(
+          scan,
+          attempt.base,
+          attempt.queryId,
+          attempt.operation,
+          new URLSearchParams(attempt.params),
+          attempt.variables,
+          attempt.method,
+          undefined,
+          attempt.encoding,
+        );
+      } catch (error) {
+        if (isXRequestBudgetError(error) || scan.controller.signal.aborted) throw error;
+        response = {status: 0, json: null, text: ''};
+        break;
+      }
+      assertScan(scan);
+      if (response.status !== 429) break;
+      await scan.budget.waitForRetry(scan.controller.signal);
+      assertScan(scan);
+    }
+    if (response.status < 200 || response.status >= 300) continue;
+    const parsed = parsePostRead(response.json, postId, new Date().toISOString());
+    if (parsed.status === 'ok' || parsed.status === 'truncated' ||
+        parsed.status === 'forbidden' || parsed.status === 'not-found') {
+      return parsed;
+    }
+    last = parsed;
+  }
+  return last;
+}
+
+function historyRequestAttempts(profileId: string, account: string): GraphqlAttempt[] {
+  const observed = observedInteractionRequests.get('originals');
+  const attempts: GraphqlAttempt[] = [];
+  const seen = new Set<string>();
+  const add = (attempt: typeof attempts[number]) => {
+    const key = attempt.base + '|' + attempt.queryId + '|' + attempt.operation;
+    if (seen.has(key)) return;
+    seen.add(key);
+    attempts.push(attempt);
+  };
+  if (observed) {
+    const variables: Json = { ...observed.variables };
+    if ('userId' in variables) variables.userId = profileId;
+    if ('screenName' in variables) variables.screenName = account;
+    if (!('userId' in variables) && !('screenName' in variables)) variables.userId = profileId;
+    variables.count = 20;
+    delete variables.cursor;
+    const params = new URLSearchParams(observed.params);
+    if (!params.has('features')) params.set('features', JSON.stringify(userListFeatures));
+    add({
+      base: observed.base,
+      queryId: observed.queryId,
+      operation: 'UserOriginalsTimeline',
+      params: [...params.entries()],
+      variables,
+      method: observed.method,
+      encoding: observed.encoding,
+    });
+  }
+  const params: Array<[string, string]> = [
+    ['features', JSON.stringify(userListFeatures)],
+    ['fieldToggles', JSON.stringify({withArticlePlainText: false})],
+  ];
+  const variables: Json = {
+    userId: profileId,
+    screenName: account,
+    count: 20,
+    includePromotedContent: true,
+    withCommunity: true,
+    withVoice: true,
+  };
+  for (const base of graphqlBaseCandidates(observed?.base)) {
+    for (const queryId of [queryIds.userOriginals, queryIds.userOriginalsFallback]) {
+      add({
+        base,
+        queryId,
+        operation: 'UserOriginalsTimeline',
+        params,
+        variables,
+        method: 'GET',
+        encoding: 'form',
+      });
+    }
+  }
+  return attempts;
+}
+
+async function runPostCheck(
+  account: string,
+  revision: number,
+  postId: string,
+  author?: string,
+): Promise<PostCheckRun> {
+  if (!/^[A-Za-z0-9_]{1,15}$/.test(account) || !/^[1-9]\d{0,19}$/.test(postId) ||
+      (author !== undefined && !/^[A-Za-z0-9_]{1,15}$/.test(author))) {
+    return {ok: false, status: 'invalid', error: '帖子检测参数无效'};
+  }
+  const accountLower = account.toLowerCase();
+  const auth = captured.auth;
+  const csrf = captured.csrf;
+  if (!hooksActive() || !capturedSessionReady || revision !== sessionRevision ||
+      !auth || !csrf || cookieValue('ct0') !== csrf) {
+    return {ok: false, status: 'identity', error: '尚未捕获 X 登录态，请刷新 X 页面后重试'};
+  }
+  if (activeScan) return {ok: false, status: 'busy', error: '扫描、关系操作或检测正在进行'};
+  const scan: ScanContext = {
+    account: accountLower,
+    session: {auth, csrf},
+    revision,
+    controller: new AbortController(),
+    budget: createXRequestBudget(),
+    kind: 'check',
+  };
+  activeScan = scan;
+  try {
+    assertScan(scan);
+    emitCheckProgress('确认当前账号', {});
+    const identity = await verifyScanIdentity(scan, accountLower);
+    assertScan(scan);
+    if (!identity.ok) return {ok: false, status: 'identity', error: identity.error};
+    emitCheckProgress('读取帖子', {});
+    const read = await fetchPostRead(scan, postId);
+    assertScan(scan);
+    if (read.status === 'forbidden' || read.status === 'not-found') {
+      return {
+        ok: false,
+        status: read.status,
+        error: read.error || (read.status === 'forbidden' ? '无权查看该帖子' : '帖子不存在或已删除'),
+      };
+    }
+    if (read.status === 'unavailable' || !read.post) {
+      return {ok: false, status: 'unavailable', error: read.error || '无法读取该帖子'};
+    }
+    const post = read.post;
+    if (author && post.author.handle.toLowerCase() !== author.toLowerCase()) {
+      return {
+        ok: false,
+        status: 'author-mismatch',
+        error: `链接中的作者 @${author} 与 X 返回的作者 @${post.author.handle} 不一致`,
+      };
+    }
+    const report = checkPost({
+      postId: post.postId,
+      author: {
+        ...(post.author.id ? {id: post.author.id} : {}),
+        handle: post.author.handle,
+        ...(post.author.name ? {name: post.author.name} : {}),
+        ...(post.author.avatar ? {avatar: post.author.avatar} : {}),
+        ...(post.author.badge ? {badge: post.author.badge} : {}),
+      },
+      ...(post.createdAt ? {createdAt: post.createdAt} : {}),
+      ...(post.sampledAt ? {sampledAt: post.sampledAt} : {}),
+      content: post.content,
+      views: post.views ?? null,
+      likes: post.likes ?? null,
+      replies: post.replies ?? null,
+      retweets: post.retweets ?? null,
+      ...(post.officialNotices ? {officialNotices: post.officialNotices} : {}),
+      ...(post.url ? {url: post.url} : {}),
+    }, {
+      path: 'link',
+      sourceStatus: read.status === 'truncated' ? 'truncated' : 'ok',
+    });
+    const truncated = read.status === 'truncated' || report.sourceStatus === 'truncated';
+    return {
+      ok: true,
+      report,
+      truncated,
+      ...(read.error ? {notice: read.error} : {}),
+    };
+  } catch (error) {
+    if (isXRequestBudgetError(error)) return {ok: false, status: 'budget', error: error.message};
+    if (scan.controller.signal.aborted) return {ok: false, status: 'aborted', error: '检测已中止'};
+    return {
+      ok: false,
+      status: 'unavailable',
+      error: error instanceof Error ? error.message.slice(0, 160) : '检测中断',
+    };
+  } finally {
+    if (activeScan === scan) activeScan = null;
+  }
+}
+
+async function runHistoryCheck(
+  account: string,
+  revision: number,
+  target: number,
+  sinceMs: number,
+  untilMs: number | undefined,
+  rangeLabel: string,
+): Promise<HistoryCheckRun> {
+  if (!/^[A-Za-z0-9_]{1,15}$/.test(account) ||
+      !Number.isSafeInteger(target) || target < 1 || target > 500 ||
+      !Number.isFinite(sinceMs) || sinceMs <= 0 ||
+      (untilMs !== undefined && (!Number.isFinite(untilMs) || untilMs < sinceMs)) ||
+      typeof rangeLabel !== 'string' || !rangeLabel.trim() || rangeLabel.length > 80) {
+    return {ok: false, status: 'invalid', error: '历史检测参数无效'};
+  }
+  const accountLower = account.toLowerCase();
+  const auth = captured.auth;
+  const csrf = captured.csrf;
+  if (!hooksActive() || !capturedSessionReady || revision !== sessionRevision ||
+      !auth || !csrf || cookieValue('ct0') !== csrf) {
+    return {ok: false, status: 'identity', error: '尚未捕获 X 登录态，请刷新 X 页面后重试'};
+  }
+  if (activeScan) return {ok: false, status: 'busy', error: '扫描、关系操作或检测正在进行'};
+  const scan: ScanContext = {
+    account: accountLower,
+    session: {auth, csrf},
+    revision,
+    controller: new AbortController(),
+    budget: createXRequestBudget(),
+    kind: 'check',
+  };
+  activeScan = scan;
+  const posts: CheckPost[] = [];
+  const seenPosts = new Set<string>();
+  let skipped = 0;
+  let failed = 0;
+  let complete = false;
+  let stopped = false;
+  let incompleteReason = '';
+  const progress = (phase: string, extra: Omit<Partial<CheckProgress>, 'phase'> = {}) => {
+    const counts = checkCounts(posts);
+    emitCheckProgress(phase, {
+      ...counts,
+      target,
+      skipped,
+      failed,
+      remaining: Math.max(0, target - posts.length),
+      ...extra,
+    });
+  };
+  const build = (isStopped: boolean, isComplete: boolean, reason?: string) =>
+    buildHistoryCheckReport({
+      account: accountLower,
+      posts,
+      target,
+      skipped,
+      requestErrors: failed,
+      complete: isComplete,
+      stopped: isStopped,
+      ...(reason ? {incompleteReason: reason} : {}),
+      rangeLabel: rangeLabel.trim(),
+    });
+  try {
+    assertScan(scan);
+    progress('确认当前账号');
+    const identity = await verifyScanIdentity(scan, accountLower);
+    assertScan(scan);
+    if (!identity.ok) return {ok: false, status: 'identity', error: identity.error};
+    progress('读取本人主页');
+    const profile = await graphqlProfile(scan, accountLower);
+    assertScan(scan);
+    if (!profile || !sameUser(profile, accountLower) || (identity.id && profile.id !== identity.id)) {
+      return {ok: false, status: 'identity', error: '账号校验不一致，已中止检测'};
+    }
+    const attempts = historyRequestAttempts(profile.id, accountLower);
+    let chosen: GraphqlAttempt | null = null;
+    let cursor = '';
+    const seenCursors = new Set<string>();
+    const maxPages = Math.min(60, Math.ceil(target / 10) + 10);
+    let pages = 0;
+    while (pages < maxPages && posts.length < target) {
+      assertScan(scan);
+      progress('读取历史帖');
+      const ordered: GraphqlAttempt[] = chosen
+        ? [chosen, ...attempts.filter(item => item !== chosen)]
+        : attempts;
+      let page: HistoryPageResult | null = null;
+      let httpFailure = '';
+      for (const attempt of ordered) {
+        const variables: Json = { ...attempt.variables, count: 20 };
+        if (cursor) variables.cursor = cursor;
+        else delete variables.cursor;
+        const params = new URLSearchParams(attempt.params);
+        if (!params.has('features')) params.set('features', JSON.stringify(userListFeatures));
+        let response: {status: number; json: unknown; text: string; reset?: number};
+        while (true) {
+          try {
+            response = await requestGraphql(
+              scan,
+              attempt.base,
+              attempt.queryId,
+              attempt.operation,
+              params,
+              variables,
+              attempt.method,
+              undefined,
+              attempt.encoding,
+            );
+          } catch (error) {
+            if (isXRequestBudgetError(error) || scan.controller.signal.aborted) throw error;
+            response = {status: 0, json: null, text: ''};
+            break;
+          }
+          assertScan(scan);
+          if (response.status !== 429) break;
+          progress('X 限流，等待恢复');
+          await scan.budget.waitForRetry(scan.controller.signal);
+          assertScan(scan);
+        }
+        if (response.status < 200 || response.status >= 300) {
+          httpFailure = response.status ? `HTTP ${response.status}` : '网络请求失败';
+          continue;
+        }
+        const parsed = parseHistoryPage(
+          response.json,
+          accountLower,
+          sinceMs,
+          new Date().toISOString(),
+        );
+        if (!parsed.valid) continue;
+        page = parsed;
+        chosen = attempt;
+        break;
+      }
+      if (!page) {
+        failed++;
+        incompleteReason = httpFailure ? `读取历史帖失败（${httpFailure}）` : '历史时间线返回异常';
+        break;
+      }
+      pages++;
+      skipped += page.skipped;
+      for (const post of page.items) {
+        if (seenPosts.has(post.postId)) {
+          skipped++;
+          continue;
+        }
+        seenPosts.add(post.postId);
+        const created = post.createdAt ? Date.parse(post.createdAt) : NaN;
+        if (untilMs !== undefined && Number.isFinite(created) && created > untilMs) continue;
+        posts.push({
+          postId: post.postId,
+          author: {
+            ...(post.author.id ? {id: post.author.id} : {}),
+            handle: post.author.handle,
+            ...(post.author.name ? {name: post.author.name} : {}),
+            ...(post.author.avatar ? {avatar: post.author.avatar} : {}),
+            ...(post.author.badge ? {badge: post.author.badge} : {}),
+          },
+          ...(post.createdAt ? {createdAt: post.createdAt} : {}),
+          ...(post.sampledAt ? {sampledAt: post.sampledAt} : {}),
+          content: post.content,
+          views: post.views ?? null,
+          likes: post.likes ?? null,
+          replies: post.replies ?? null,
+          retweets: post.retweets ?? null,
+          ...(post.officialNotices ? {officialNotices: post.officialNotices} : {}),
+          ...(post.url ? {url: post.url} : {}),
+        });
+        if (posts.length >= target) break;
+      }
+      progress('读取历史帖');
+      if (posts.length >= target) {
+        complete = true;
+        break;
+      }
+      if (page.cutoffReached) {
+        incompleteReason = '时间范围内没有更多可读历史帖';
+        break;
+      }
+      if (!page.next || page.next === '0') {
+        incompleteReason = '时间范围内没有更多可读历史帖';
+        break;
+      }
+      if (page.next === cursor || seenCursors.has(page.next)) {
+        incompleteReason = '历史分页游标重复';
+        break;
+      }
+      seenCursors.add(page.next);
+      cursor = page.next;
+      await waitForScan(scan, 250);
+    }
+    if (!complete && !incompleteReason && posts.length < target) {
+      incompleteReason = '达到本次分页上限';
+    }
+    assertScan(scan);
+    if (scan.userStopped) {
+      stopped = true;
+      complete = false;
+      incompleteReason = '';
+    }
+    return {ok: true, report: build(stopped, complete, incompleteReason || undefined), stopped};
+  } catch (error) {
+    if (scan.userStopped) {
+      stopped = true;
+      complete = false;
+      incompleteReason = '';
+      return {ok: true, report: build(true, false), stopped: true};
+    }
+    if (isXRequestBudgetError(error)) {
+      return {ok: true, report: build(false, false, error.message), stopped: false};
+    }
+    if (scan.controller.signal.aborted) {
+      return {ok: false, status: 'aborted', error: '检测已中止'};
+    }
+    return {
+      ok: false,
+      status: 'unavailable',
+      error: error instanceof Error ? error.message.slice(0, 160) : '检测中断',
+    };
+  } finally {
+    if (activeScan === scan) activeScan = null;
+  }
 }
 
 async function runScan(account: string, revision: number): Promise<ScanResult> {
@@ -1055,11 +2136,13 @@ async function runScan(account: string, revision: number): Promise<ScanResult> {
     session: {auth, csrf},
     revision,
     controller: new AbortController(),
+    budget: createXRequestBudget(),
+    kind: 'scan',
   };
   activeScan = scan;
   try {
     assertScan(scan);
-    const identity = verifyScanIdentity(scan, account);
+    const identity = await verifyScanIdentity(scan, account);
     assertScan(scan);
     if (!identity.ok) return {ok: false, error: identity.error};
     const profile = await graphqlProfile(scan, account);
@@ -1069,32 +2152,47 @@ async function runScan(account: string, revision: number): Promise<ScanResult> {
       return {ok: false, error: '账号校验不一致，已中止扫描'};
     }
     emit('progress', cleanProgress('读取粉丝', 0, profile.followers));
-    let followers = await readSide(scan, 'followers', profile.id, profile.followers, 'rest');
+    type SideRead = {items: XUser[]; complete: boolean; error?: string; budgetStopped?: boolean};
+    let followers: SideRead = await readSide(scan, 'followers', profile.id, profile.followers, 'rest');
     assertScan(scan);
-    if (!followers.complete) {
+    let budgetStopped = Boolean(followers.budgetStopped);
+    if (!followers.complete && !budgetStopped) {
       emit('progress', cleanProgress('粉丝 REST 未完成，改用 GraphQL', followers.items.length, profile.followers));
       const graphql = await readSide(scan, 'followers', profile.id, profile.followers, 'graphql');
       assertScan(scan);
       const items = mergeUsers(followers.items, graphql.items);
       const complete = graphql.complete && (graphql.items.length > 0 || profile.followers === items.length);
       followers = {items, complete, ...(!complete ? {error: graphql.error ?? followers.error ?? 'fallback-incomplete'} : {})};
+      budgetStopped = Boolean(graphql.budgetStopped);
     }
     emit('progress', cleanProgress('读取关注', 0, profile.following));
-    let following = await readSide(scan, 'following', profile.id, profile.following, 'rest', 'friends/list.json');
-    assertScan(scan);
-    if (!following.complete) {
-      emit('progress', cleanProgress('关注 REST 未完成，改用 GraphQL', following.items.length, profile.following));
-      const legacy = await readSide(scan, 'following', profile.id, profile.following, 'rest', 'friends/following/list.json');
+    let following: SideRead;
+    if (budgetStopped) {
+      following = {
+        items: [],
+        complete: false,
+        error: '关注名单未读取',
+      };
+    } else {
+      following = await readSide(scan, 'following', profile.id, profile.following, 'rest', 'friends/list.json');
       assertScan(scan);
-      const legacyItems = mergeUsers(following.items, legacy.items);
-      const legacyComplete = legacy.complete && (legacy.items.length > 0 || profile.following === legacyItems.length);
-      following = {items: legacyItems, complete: legacyComplete, ...(!legacyComplete ? {error: legacy.error ?? following.error ?? 'fallback-incomplete'} : {})};
-      if (!following.complete) {
-        const graphql = await readSide(scan, 'following', profile.id, profile.following, 'graphql');
+      budgetStopped = Boolean(following.budgetStopped);
+      if (!following.complete && !budgetStopped) {
+        emit('progress', cleanProgress('关注 REST 未完成，改用 GraphQL', following.items.length, profile.following));
+        const legacy = await readSide(scan, 'following', profile.id, profile.following, 'rest', 'friends/following/list.json');
         assertScan(scan);
-        const items = mergeUsers(following.items, graphql.items);
-        const complete = graphql.complete && (graphql.items.length > 0 || profile.following === items.length);
-        following = {items, complete, ...(!complete ? {error: graphql.error ?? following.error ?? 'fallback-incomplete'} : {})};
+        const legacyItems = mergeUsers(following.items, legacy.items);
+        const legacyComplete = legacy.complete && (legacy.items.length > 0 || profile.following === legacyItems.length);
+        following = {items: legacyItems, complete: legacyComplete, ...(!legacyComplete ? {error: legacy.error ?? following.error ?? 'fallback-incomplete'} : {})};
+        budgetStopped = Boolean(legacy.budgetStopped);
+        if (!following.complete && !budgetStopped) {
+          const graphql = await readSide(scan, 'following', profile.id, profile.following, 'graphql');
+          assertScan(scan);
+          const items = mergeUsers(following.items, graphql.items);
+          const complete = graphql.complete && (graphql.items.length > 0 || profile.following === items.length);
+          following = {items, complete, ...(!complete ? {error: graphql.error ?? following.error ?? 'fallback-incomplete'} : {})};
+          budgetStopped = Boolean(graphql.budgetStopped);
+        }
       }
     }
     const cleanFollowers = followers.items.filter(user => !sameUser(user, account));
@@ -1102,19 +2200,21 @@ async function runScan(account: string, revision: number): Promise<ScanResult> {
     const complete = followers.complete && following.complete;
     assertScan(scan);
     let interactions: InteractionFetch & { sources?: string[] } | null = null;
-    try {
-      interactions = await readInteractions(scan, {
-        id: profile.id,
-        handle: profile.handle.toLowerCase(),
-      });
-    } catch (error) {
-      if (scan.controller.signal.aborted || !hooksActive()) throw error;
-      interactions = {
-        events: [],
-        complete: false,
-        sources: [],
-        error: error instanceof Error ? error.message.slice(0, 160) : '互动记录读取失败',
-      };
+    if (!budgetStopped) {
+      try {
+        interactions = await readInteractions(scan, {
+          id: profile.id,
+          handle: profile.handle.toLowerCase(),
+        });
+      } catch (error) {
+        if (scan.controller.signal.aborted || !hooksActive()) throw error;
+        interactions = {
+          events: [],
+          complete: false,
+          sources: [],
+          error: error instanceof Error ? error.message.slice(0, 160) : '互动记录读取失败',
+        };
+      }
     }
     assertScan(scan);
     return {
@@ -1166,11 +2266,13 @@ async function runAction(
     session: {auth, csrf},
     revision,
     controller: new AbortController(),
+    budget: createXRequestBudget(),
+    kind: 'action',
   };
   activeScan = action;
   try {
     assertScan(action);
-    const identity = verifyScanIdentity(action, viewer);
+    const identity = await verifyScanIdentity(action, viewer);
     assertScan(action);
     if (!identity.ok) return {ok: false, error: identity.error};
 
@@ -1191,9 +2293,10 @@ async function runAction(
     }
     const desired = kind === 'follow';
     if (profile.viewerFollows !== desired) {
-      const endpoint = desired
-        ? '/i/api/1.1/friendships/create.json'
-        : '/i/api/1.1/friendships/destroy.json';
+      const endpoint = restUrl(
+        restBaseCandidates()[0]!,
+        desired ? 'friendships/create.json' : 'friendships/destroy.json',
+      );
       const body = new URLSearchParams({user_id: profile.id}).toString();
       const response = await requestJson(
         action,
@@ -1250,12 +2353,22 @@ async function runAction(
 
 function installBridge() {
   portCommands.set('api', raw => {
-    if (raw.length > 500) return;
+    if (raw.length > 4096) return;
     let data: {
       type?: string; account?: string; reqId?: string; revision?: number;
       target?: string; targetId?: string; kind?: string;
+      postId?: string; author?: string; count?: number;
+      sinceMs?: number; untilMs?: number; rangeLabel?: string;
     };
     try { data = JSON.parse(raw); } catch { return; }
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'stop-check') {
+      if (activeScan?.kind === 'check' && !activeScan.controller.signal.aborted) {
+        activeScan.userStopped = true;
+        activeScan.controller.abort();
+      }
+      return;
+    }
     if (!data?.reqId) return;
     if (data.type === 'session-check') {
       const valid = hooksActive() && capturedSessionReady &&
@@ -1307,6 +2420,58 @@ function installBridge() {
         data.kind,
         data.target,
         typeof data.targetId === 'string' ? data.targetId : undefined,
+      ).then(result => emit('api-result', {reqId: data.reqId, ...result}));
+      return;
+    }
+    if (data.type === 'post-check' && typeof data.account === 'string' &&
+        typeof data.postId === 'string' && typeof data.revision === 'number') {
+      const account = data.account.toLowerCase();
+      const sessionError = (() => {
+        if (!capturedSessionReady || data.revision !== sessionRevision) {
+          return 'X 登录态已变化，请刷新页面后重试';
+        }
+        if ((timelineAccount && timelineAccount !== account) ||
+            (sessionOwner?.revision === sessionRevision && sessionOwner.handle !== account)) {
+          return '账号已切换，检测已中止';
+        }
+        return '';
+      })();
+      if (sessionError) {
+        emit('api-result', {reqId: data.reqId, ok: false, status: 'identity', error: sessionError});
+        return;
+      }
+      void runPostCheck(
+        account,
+        data.revision,
+        data.postId,
+        typeof data.author === 'string' && data.author.trim() ? data.author.trim() : undefined,
+      ).then(result => emit('api-result', {reqId: data.reqId, ...result}));
+      return;
+    }
+    if (data.type === 'history-check' && typeof data.account === 'string' &&
+        typeof data.revision === 'number' && typeof data.count === 'number') {
+      const account = data.account.toLowerCase();
+      const sessionError = (() => {
+        if (!capturedSessionReady || data.revision !== sessionRevision) {
+          return 'X 登录态已变化，请刷新页面后重试';
+        }
+        if ((timelineAccount && timelineAccount !== account) ||
+            (sessionOwner?.revision === sessionRevision && sessionOwner.handle !== account)) {
+          return '账号已切换，检测已中止';
+        }
+        return '';
+      })();
+      if (sessionError) {
+        emit('api-result', {reqId: data.reqId, ok: false, status: 'identity', error: sessionError});
+        return;
+      }
+      void runHistoryCheck(
+        account,
+        data.revision,
+        data.count,
+        typeof data.sinceMs === 'number' ? data.sinceMs : NaN,
+        typeof data.untilMs === 'number' ? data.untilMs : undefined,
+        typeof data.rangeLabel === 'string' ? data.rangeLabel : '',
       ).then(result => emit('api-result', {reqId: data.reqId, ...result}));
     }
   });
@@ -1380,9 +2545,7 @@ function syncPageRoute() {
     return;
   }
   invalidateSession();
-  observedProfileRequests.clear();
-  observedListRequests.clear();
-  observedInteractionRequests.clear();
+  clearObservedRequests();
   pendingEvents.length = 0;
 }
 
@@ -1502,6 +2665,7 @@ function storeTweetRow(tweet: Json, users: Json | null, id: string): Record<stri
   const avatar = asText(avatarBox?.image_url) || asText(legacy.profile_image_url_https) ||
     asText(user.profile_image_url_https);
   const counts = asObject(tweet.counts) ?? {};
+  const content = parseTweetContent(tweet);
   return {
     id,
     ...( /^[1-9]\d{0,19}$/.test(authorId) ? {authorId} : {} ),
@@ -1516,7 +2680,7 @@ function storeTweetRow(tweet: Json, users: Json | null, id: string): Record<stri
     restricted: storeRestricted(user,legacy),
     zero: numericCount(relation.friends_count) === 0 || numericCount(legacy.friends_count) === 0,
     created: new Date(createdMs).toISOString(),
-    excerpt: (asText(tweet.full_text) || asText(legacy.full_text)).slice(0, 180),
+    ...content,
     views,
     followers: numericCount(relation.followers) ?? numericCount(legacy.followers_count) ?? numericCount(user.followers_count),
     likes: numericCount(tweet.favorite_count) ?? numericCount(legacy.favorite_count) ?? numericCount(counts.favorite_count),

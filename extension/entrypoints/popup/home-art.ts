@@ -6,6 +6,7 @@
   rank: `<path d="M24 18H8Q7 42 28 43M64 18H79Q81 41 60 43M44 53V69"/><path fill="#ffed27" d="M22 11Q43 8 66 10Q69 55 44 55Q20 55 22 11ZM25 76Q25 66 44 66Q63 66 63 76Z"/><path fill="currentColor" stroke-width="3" d="M44 21L48 29L57 30L50 36L52 44L44 40L36 44L38 36L31 30L40 29Z"/><path stroke="#ffdc00" d="M74 8L78 3M85 13L89 11"/>`,
   analysis: `<path d="M8 42Q47 31 73 9M59 8L74 7L77 20"/><path fill="#ffed27" d="M11 54H26V75H11ZM36 42H51V75H36ZM61 30H76V75H61Z"/><path stroke="#ffdc00" d="M19 23L12 17M29 16L26 7"/>`,
   compare: `<circle cx="32" cy="46" r="27" fill="#ffed27"/><circle cx="60" cy="46" r="27"/><path stroke-width="3" d="M37 40L48 29M35 52L55 32M39 60L58 41M45 67L57 55"/><path stroke="#ffdc00" d="M60 8L62 2M72 13L80 6M83 20L89 18"/>`,
+  check: `<path fill="#ffed27" d="M15 12Q40 8 70 12V68Q42 72 15 68Z"/><path d="M28 27L39 38L58 18M28 47L39 58L58 38"/><path stroke="#ffdc00" d="M79 13L88 6M84 24L92 22M73 7L75 2"/>`,
 };
 export function drawing(key:keyof typeof drawings){
   return `<svg class="bv-art" aria-hidden="true" viewBox="${key==='bird'?'0 -3 101 71':'-2 -3 96 90'}" fill="none" stroke="currentColor" stroke-width="${key==='bird'?4:6}" stroke-linejoin="round" stroke-linecap="round">${drawings[key]}</svg>`;

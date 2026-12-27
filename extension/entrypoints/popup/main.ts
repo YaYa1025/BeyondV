@@ -4,6 +4,7 @@ import {
   type Snapshot,type Member,type Classification,type ScanSummary,type AbnormalMember,type MutualBaseline,
 } from '../../lib/relations';
 import {topPage} from '../../lib/access';
+import {supportsSessionStorage, supportsSidePanel} from '../../lib/browser-support';
 import {localize,translate,translateBackupError} from './locale';
 import {command,displayView,filtersView,rulesView,scopeView,esc} from './controls';
 import {preferences,matches,problems,english} from '../../lib/preferences';
@@ -67,8 +68,24 @@ import {
 import {
   exportBeyondVBackup,
 } from '../../lib/backup';
+import {
+  DRAFT_CHECK_DELAY_MS,
+  PLATFORM_RULES_URL,
+  checkDraft,
+  draftHasHighRisk,
+  parsePostUrl,
+  pruneCompactCheckReports,
+  replacementForDraft,
+  riskCategoryLabel,
+  riskLevelLabel,
+  type CheckProgress,
+  type CompactCheckReport,
+  type HistoryCheckReport,
+  type PostCheckFinding,
+  type PostCheckReport,
+} from '../../lib/post-check.ts';
 
-type Tab = 'home' | 'people' | 'context' | 'rank' | 'analysis' | 'compare' | 'settings';
+type Tab = 'home' | 'people' | 'context' | 'rank' | 'analysis' | 'check' | 'compare' | 'settings';
 
 const stored = await browser.storage.local.get(null);
 let storageSnapshot:Record<string,unknown>={...stored};
@@ -123,6 +140,42 @@ type AnalysisKind='circle'|'tree'|'valuation'|'fun'|'changes'|'timeline';
 let analysisKind:AnalysisKind='circle';
 let timelineData:TimelineScan[]=[];
 let timelineLimit=80;
+
+type CheckMode='link'|'history'|'draft'|'log';
+type CheckFinal=
+  | {ok:true;kind:'post';account:string;saved?:boolean;report:PostCheckReport;truncated:boolean;notice?:string}
+  | {ok:true;kind:'history';account:string;saved?:boolean;report:HistoryCheckReport;stopped:boolean}
+  | {ok:false;kind:'post'|'history';account:string;status:string;error:string};
+type CheckSnapshot={
+  id?:number;
+  busy:boolean;stopping:boolean;kind:'post'|'history';account:string;
+  progress:CheckProgress|null;message:string;result?:CheckFinal;
+};
+let checkMode:CheckMode='link';
+let checkReports:CompactCheckReport[]=[];
+let linkInput='';
+let linkReport:PostCheckReport|null=null;
+let linkNotice='';
+let linkError='';
+let linkBusy=false;
+let linkJob:CheckSnapshot|null=null;
+let linkToken=0;
+let linkPollTimer=0;
+let historyTarget:'20'|'100'|'500'|'custom'='100';
+let historyCustomCount='';
+let historyRange:'7'|'30'|'90'|'custom'='30';
+let historyStartDate='';
+let historyTo='';
+let historyJob:CheckSnapshot|null=null;
+let historyError='';
+let historyToken=0;
+let historyPollTimer=0;
+let linkAppliedJobId=0;
+let historyAppliedJobId=0;
+let checkResumeBusy=false;
+const draftState:{
+  text:string;checkedText:string;report:PostCheckReport|null;timer:number;token:number;
+}={text:'',checkedText:'',report:null,timer:0,token:0};
 
 const modeNames: Record<Mode, string> = {
   early: '提前发现',
@@ -961,6 +1014,723 @@ function analysisView(){
     <div class="analysisBody">${bodies[analysisKind]()}</div>`;
 }
 
+function safeWebUrl(raw?:string):string{
+  if(!raw) return '';
+  try{
+    const url=new URL(raw);
+    return url.protocol==='https:'?url.href:'';
+  }catch{return '';}
+}
+function safePostUrl(raw?:string):string{
+  if(!raw) return '';
+  try{
+    const url=new URL(raw);
+    if(url.protocol!=='https:') return '';
+    if(!['x.com','www.x.com','twitter.com','www.twitter.com','mobile.twitter.com'].includes(url.hostname.toLowerCase())) return '';
+    return url.href;
+  }catch{return '';}
+}
+function activeCheckFinding(id:string,scope?:string):PostCheckFinding|undefined{
+  if((!scope||scope==='link')&&linkReport){
+    const hit=linkReport.findings.find(item=>item.id===id);
+    if(hit) return hit;
+  }
+  if((!scope||scope==='draft')&&draftState.report && draftState.checkedText===draftState.text){
+    const hit=draftState.report.findings.find(item=>item.id===id);
+    if(hit) return hit;
+  }
+  const result=historyJob?.result;
+  if((!scope||scope==='history')&&result?.ok && result.kind==='history'){
+    const hit=result.report.findings.find(item=>item.id===id);
+    if(hit) return hit;
+  }
+  return undefined;
+}
+function checkErrorText(result:{status:string;error:string}){
+  const prefix=result.status==='forbidden'?'无权限：':
+    result.status==='not-found'?'已删除或不存在：':
+    result.status==='author-mismatch'?'作者不一致：':
+    result.status==='unavailable'?'无法读取：':
+    result.status==='budget'?'请求预算已用尽：':
+    result.status==='aborted'?'检测已中止：':'';
+  return prefix+result.error;
+}
+function officialStatusLabel(status:'notice'|'none'|'unavailable'){
+  return status==='notice'?'发现 X 官方提示':status==='unavailable'?'官方提示不可用':'未发现 X 官方提示';
+}
+function exposureStatusLabel(status:string){
+  switch(status){
+    case 'not-applicable':return '不适用';
+    case 'insufficient':return '样本不足';
+    case 'normal':return '未见明显异常';
+    case 'low':return '低于同类';
+    case 'high':return '高于同类';
+    case 'anomaly':return '发现曝光异常';
+    default:return '待核实';
+  }
+}
+function renderCheckFinding(finding:PostCheckFinding,draft=false){
+  const ruleUrl=safeWebUrl(finding.ruleUrl)||PLATFORM_RULES_URL;
+  const replacement=draft && draftState.checkedText===draftState.text
+    ?replacementForDraft(draftState.text,draftState.checkedText,finding)
+    :null;
+  const postUrl=safePostUrl(finding.postUrl);
+  const source=finding.source==='local'?'本地规则':'AI 辅助';
+  return `<article class="checkFinding ${finding.level}">
+    <header class="checkFindingHead">
+      <span class="checkLevel ${finding.level}">${esc(riskLevelLabel(finding.level))}</span>
+      <strong>${esc(riskCategoryLabel(finding.category))}</strong>
+      <small class="checkSource">${esc(source)}</small>
+    </header>
+    <blockquote class="checkQuote${finding.quoteKind==='fallback'?'':' checkUserText'}">${esc(finding.quote)}</blockquote>
+    <p class="checkReason"><b>原因</b><span>${esc(finding.reason)}</span></p>
+    <p class="checkRuleText"><b>规则</b><span>${esc(finding.rule)}</span><a href="${esc(ruleUrl)}" target="_blank" rel="noopener noreferrer">查看规则</a></p>
+    <p class="checkSuggestion"><b>建议</b><span>${esc(finding.suggestion)}</span></p>
+    <div class="checkFindingActions">
+      ${finding.suggestion?`<button type="button" class="checkSmallButton" data-copy-suggestion="${esc(finding.id)}">复制建议</button>`:''}
+      ${replacement!==null?`<button type="button" class="checkReplace" data-replace-draft="${esc(finding.id)}">替换草稿</button>`:''}
+      ${postUrl?`<a class="checkSmallButton" href="${esc(postUrl)}" target="_blank" rel="noopener noreferrer">打开原帖</a>`:''}
+    </div>
+  </article>`;
+}
+function renderHistoryStats(stats:HistoryCheckReport['stats']){
+  const rows=[
+    ['target','目标',stats.target],['read','已读',stats.read],['checked','已检',stats.checked],
+    ['full','全文',stats.full],['excerpt','仅可读片段',stats.excerpt],['unavailable','不可读',stats.unavailable],
+    ['skipped','跳过',stats.skipped],['failed','失败',stats.failed],['remaining','剩余',stats.remaining],
+  ] as const;
+  return `<div class="checkStats">${rows.map(([key,name,value])=>
+    `<article data-check-stat="${key}"><span>${name}</span><b>${value}</b></article>`).join('')}</div>`;
+}
+function renderCheckExposure(report:PostCheckReport|HistoryCheckReport){
+  const history=report.path==='history'?report as HistoryCheckReport:null;
+  if(history){
+    const exposure=history.exposure;
+    return `<p class="checkStatusTag ${exposure.status}">${esc(exposureStatusLabel(exposure.status))}</p>
+      <p>${esc(exposure.summary)}</p>
+      ${exposure.anomalies.length?`<div class="checkExposureList">${exposure.anomalies.map(item=>{
+        const url=safePostUrl(item.postUrl);
+        return `<article><b>${esc(item.status==='low'?'低于同类':'高于同类')} · ${formatNumber(item.views)}</b><span>${esc(item.summary)}</span>
+          ${url?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开原帖</a>`:''}</article>`;
+      }).join('')}</div>`:''}`;
+  }
+  const exposure=(report as PostCheckReport).exposure;
+  const facts=[
+    typeof exposure.views==='number'?`浏览 ${formatNumber(exposure.views)}`:null,
+    typeof exposure.medianViews==='number'?`同类中位 ${formatNumber(exposure.medianViews)}`:null,
+    exposure.sampleSize?`样本 ${exposure.sampleSize} 条`:null,
+    exposure.comparableCount?`可比 ${exposure.comparableCount} 条`:null,
+  ].filter((value): value is string => typeof value === 'string');
+  return `<p class="checkStatusTag ${exposure.status}">${esc(exposureStatusLabel(exposure.status))}</p>
+    <p>${esc(exposure.summary)}</p>
+    ${facts.length?`<p class="checkExposureFacts">${facts.map(esc).join(' · ')}</p>`:''}`;
+}
+function renderCheckReport(report:PostCheckReport|HistoryCheckReport,options:{draft?:boolean;notice?:string}={}){
+  const draft=options.draft===true || report.path==='draft';
+  const history=report.path==='history';
+  const historyReport=history?report as HistoryCheckReport:null;
+  const postReport=historyReport?null:report as PostCheckReport;
+  const postUrl=postReport
+    ?safePostUrl(postReport.target?.url)||
+      (postReport.target?.authorHandle&&postReport.target?.postId
+        ?`https://x.com/${encodeURIComponent(postReport.target.authorHandle)}/status/${postReport.target.postId}`:'')
+    :'';
+  const scope=historyReport?historyReport.scopeLabel:postReport!.scope.checkedLabel;
+  const targetLabel=historyReport
+    ?`@${historyReport.account} · ${historyReport.rangeLabel}`
+    :postReport?.target?.authorHandle
+      ?`@${postReport.target.authorHandle}${postReport.target.postId?` · #${postReport.target.postId}`:''}`
+      :'';
+  const platformFindings=report.findings.filter(item=>item.category==='platform');
+  const contentFindings=report.findings.filter(item=>item.category!=='platform');
+  const emptyContent=historyReport&&historyReport.stats.read===0
+    ?'尚未读取到历史帖'
+    :report.path==='draft'
+      ?'草稿为空，尚未检查。'
+      :postReport?.scope.textChecked
+        ?'本次已检查范围内未发现明显风险'
+        :'未读取到可检查正文';
+  const banner=historyReport
+    ?!historyReport.complete
+      ?`<p class="checkBanner warn">${historyReport.stopped
+        ?`已停止，保留本次已完成的 ${historyReport.stats.read} 条（目标 ${historyReport.stats.target} 条未完成）。`
+        :`本次未完成${historyReport.incompleteReason?`（${esc(historyReport.incompleteReason)}）`:''}，未取得 ${historyReport.stats.remaining} 条。`}</p>`
+      :''
+    :postReport?.sourceStatus==='truncated'||postReport?.scope.textKind==='excerpt'
+      ?`<p class="checkBanner warn">${options.notice
+        ?`${esc(options.notice)}；仅检查可读片段，未按全文通过。`
+        :'仅检查可读片段，未按全文通过。'}</p>`
+      :postReport?.scope.textKind==='unavailable'
+        ?'<p class="checkBanner warn">未读取到正文：只检查了可读媒体说明和官方提示。</p>'
+        :'';
+  const truncatedNotice=historyReport?.findingsTruncated
+    ?'<p class="checkBanner warn">风险条目超过 800 项，界面仅显示前 800 项；摘要数量包含全部命中项。</p>'
+    :'';
+  const exposureNotes=postReport?.exposure.notes??[];
+  return `<div class="checkReport ${report.path}" data-check-scope="${report.path}">
+    <div class="checkReportHead">
+      <div>
+        <h3>${history?'历史检测结果':draft?'草稿检查结果':'链接检测结果'}</h3>
+        <p class="checkSummary">${esc(report.summary)}</p>
+      </div>
+      ${postUrl?`<a class="checkOpenPost" href="${esc(postUrl)}" target="_blank" rel="noopener noreferrer">打开原帖</a>`:''}
+    </div>
+    <p class="checkMeta">${[scanDate(Date.parse(report.checkedAt)),targetLabel,scope].filter(Boolean).map(esc).join(' · ')}</p>
+    ${banner}
+    ${truncatedNotice}
+    ${historyReport?renderHistoryStats(historyReport.stats):''}
+    <div class="checkColumns">
+      <section class="checkColumn checkOfficial">
+        <h4>X 官方提示</h4>
+        <p class="checkStatusTag ${report.official.status}">${esc(officialStatusLabel(report.official.status))}</p>
+        <p>${esc(report.official.summary)}</p>
+        ${report.official.notices.length?`<ul class="checkOfficialList">${report.official.notices.map(notice=>
+          `<li class="checkOfficialNotice checkUserText">${esc(notice)}</li>`).join('')}</ul>`:''}
+        ${platformFindings.map(item=>renderCheckFinding(item,false)).join('')}
+        <a class="checkRuleLink" href="${esc(safeWebUrl(report.official.url)||PLATFORM_RULES_URL)}" target="_blank" rel="noopener noreferrer">查看 X 官方规则</a>
+      </section>
+      <section class="checkColumn checkContent">
+        <h4>内容风险</h4>
+        ${contentFindings.length
+          ?contentFindings.map(item=>renderCheckFinding(item,draft)).join('')
+          :`<p class="checkEmpty">${esc(emptyContent)}</p>`}
+      </section>
+      <section class="checkColumn checkExposure">
+        <h4>曝光表现</h4>
+        ${renderCheckExposure(report)}
+      </section>
+    </div>
+    ${exposureNotes.length?`<section class="checkContext"><h4>曝光背景</h4><ul class="checkContextNotes">${exposureNotes.map(note=>`<li>${esc(note)}</li>`).join('')}</ul></section>`:''}
+    <ul class="checkNotes">${report.notes.filter(Boolean).map(note=>`<li>${esc(note)}</li>`).join('')}</ul>
+  </div>`;
+}
+function checkModeLabel(mode:CheckMode){
+  return mode==='link'?'链接':mode==='history'?'历史':mode==='draft'?'草稿':'历史记录';
+}
+function linkSection(){
+  const busy=linkBusy||!!historyJob?.busy;
+  const hint=!account?'请先打开已登录的 X 页面。':paused?'采集已暂停，请先恢复采集。':'只读取当前账号有权查看的帖子，不会访问可疑链接，也不会发布内容。';
+  return `<section class="checkPanel">
+    <p class="checkHint">${hint}</p>
+    <form id="linkCheckForm" class="checkForm" novalidate>
+      <label for="postLinkInput">X 帖子链接</label>
+      <div class="checkInputRow">
+        <input id="postLinkInput" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+          placeholder="https://x.com/user/status/..." value="${esc(linkInput)}" ${linkBusy?'disabled':''}>
+        <button type="submit" class="scan" ${busy?'disabled':''}>${linkBusy?'检测中':'检测链接'}</button>
+      </div>
+    </form>
+    <p id="linkProgress" class="checkProgress" role="status">${linkBusy?esc(linkJob?.progress?.phase||linkJob?.message||'正在检测'):''}</p>
+    ${linkError?`<p class="checkError" role="alert">${esc(linkError)}</p>`:''}
+    <div id="linkResult">
+      ${linkReport?renderCheckReport(linkReport,{notice:linkNotice}):''}
+    </div>
+  </section>`;
+}
+function historyStartDisabled(){
+  return !account||paused||!!historyJob?.busy||linkBusy;
+}
+function historyProgressSection(){
+  if(historyError) return `<p class="checkError" role="alert">${esc(historyError)}</p>`;
+  const job=historyJob;
+  if(!job?.busy) return '';
+  const progress=job.progress;
+  const fields=[
+    ['target','目标'],['read','已读'],['checked','已检'],['full','全文'],['excerpt','摘要'],
+    ['unavailable','不可读'],['skipped','跳过'],['failed','失败'],['remaining','剩余'],
+  ] as const;
+  const stats=progress?fields.filter(([key])=>typeof progress[key]==='number').map(([key,name])=>
+    `<span>${name} <b>${progress[key]}</b></span>`).join(''):'';
+  return `<div class="checkProgressCard">
+    <div class="checkProgressHead"><b>${esc(job.message||'检测中')}</b><span>历史检测</span></div>
+    ${stats?`<div class="checkProgressStats">${stats}</div>`:''}
+    ${job.stopping?'<p class="checkHint">正在停止，等待本轮已完成结果。</p>':''}
+  </div>`;
+}
+function historyResultSection(){
+  const result=historyJob?.result;
+  if(result){
+    if(result.ok && result.kind==='history') return renderCheckReport(result.report);
+    if(!result.ok) return `<p class="checkError" role="alert">${esc(checkErrorText(result))}</p>`;
+  }
+  if(historyJob?.busy||historyError) return '';
+  return `<p class="checkHint">选择目标数量和时间范围后开始检测。未读取到的帖子不会记为通过。</p>`;
+}
+function historySection(){
+  const targets:[typeof historyTarget,string][]=[['20','20 条'],['100','100 条'],['500','500 条'],['custom','自定义']];
+  const ranges:[typeof historyRange,string][]=[['7','近 7 天'],['30','近 30 天'],['90','近 90 天'],['custom','自定义']];
+  return `<section class="checkPanel">
+    ${!account?'<p class="checkHint">请先打开已登录的 X 页面。</p>':paused?'<p class="checkHint">采集已暂停，请先恢复采集。</p>':''}
+    <div class="checkControls">
+      <div class="checkControlBlock">
+        <span class="checkLabel">目标数量</span>
+        <div class="segment checkSegment">${targets.map(([value,name])=>
+          `<button type="button" data-history-target="${value}" class="${historyTarget===value?'on':''}" aria-pressed="${historyTarget===value}">${name}</button>`).join('')}</div>
+        ${historyTarget==='custom'?`<label class="checkSmallField">自定义数量
+          <input id="historyCustomCount" type="number" min="1" max="500" step="1" value="${esc(historyCustomCount)}"></label>`:''}
+      </div>
+      <div class="checkControlBlock">
+        <span class="checkLabel">时间范围</span>
+        <div class="segment checkSegment">${ranges.map(([value,name])=>
+          `<button type="button" data-history-range="${value}" class="${historyRange===value?'on':''}" aria-pressed="${historyRange===value}">${name}</button>`).join('')}</div>
+        ${historyRange==='custom'?`<div class="checkDateRange">
+          <label class="checkSmallField">开始日期<input id="historyFrom" type="date" value="${esc(historyStartDate)}"></label>
+          <label class="checkSmallField">结束日期<input id="historyTo" type="date" value="${esc(historyTo)}"></label>
+        </div>`:''}
+      </div>
+      <div class="checkActions">
+        <button type="button" id="startHistoryCheck" class="scan" ${historyStartDisabled()?'disabled':''}>开始检测</button>
+        <button type="button" id="stopHistoryCheck" class="actionButton" ${!historyJob?.busy||historyJob.stopping?'disabled':''}>停止检测</button>
+      </div>
+    </div>
+    <div id="historyProgress" role="status" aria-live="polite">${historyProgressSection()}</div>
+    <div id="historyResultArea">${historyResultSection()}</div>
+  </section>`;
+}
+function draftResultSection(){
+  const report=draftState.report;
+  if(!report){
+    const hint=!draftState.text
+      ?'输入草稿后会在本机检查，内容不会上传或写入历史。'
+      :!settings.draftAutoCheck&&!settings.draftManualCheck
+        ?'草稿检测已关闭，可在设置中开启。'
+        :!settings.draftAutoCheck
+          ?'自动检查已关闭，可点击手动检查。'
+          :'停止输入片刻后自动检查，也可以点击手动检查。';
+    return `<p class="checkHint">${hint}</p>`;
+  }
+  if(draftState.checkedText!==draftState.text) return '<p class="checkHint">草稿已变化，旧建议已丢弃。</p>';
+  const highRisk=settings.draftPublishWarning&&draftHasHighRisk(report);
+  return `${highRisk?`<div class="checkRiskBanner" role="alert"><b>发布前提醒</b><span>发现高风险表述，请核对后再发布。本工具不会拦截或自动修改发布内容。</span></div>`:''}
+    ${renderCheckReport(report,{draft:true})}`;
+}
+function draftSection(){
+  const enabled=(value:boolean)=>value?'开启':'关闭';
+  return `<section class="checkPanel">
+    <div class="checkDraftTools">
+      <span class="checkHint">草稿只存在于当前页面内存，不写入存储、历史、通知或备份。</span>
+      <button type="button" id="checkDraftNow" class="actionButton" ${settings.draftManualCheck?'':'disabled'}>手动检查</button>
+    </div>
+    <label class="checkLabel" for="draftInput">草稿内容</label>
+    <textarea id="draftInput" class="checkDraftInput" rows="8" spellcheck="false"
+      placeholder="输入要发布的内容…">${esc(draftState.text)}</textarea>
+    <div id="draftResultArea" class="checkDraftResult">${draftResultSection()}</div>
+    <p class="checkHint">自动检查：${enabled(settings.draftAutoCheck)} · 手动检查：${enabled(settings.draftManualCheck)} · 发布前提醒：${enabled(settings.draftPublishWarning)}
+      <button type="button" class="checkLinkButton" data-tab="settings">调整</button></p>
+  </section>`;
+}
+function checkLogSection(){
+  if(!checkReports.length){
+    return `<section class="checkPanel">${emptyView('还没有检测记录','完成链接或历史检测后，报告摘要会保存在这里。')}</section>`;
+  }
+  return `<section class="checkLog">${checkReports.map((item,index)=>{
+    const counts=item.counts;
+    const path=item.path==='history'?'历史检测':'链接检测';
+    const state=item.path==='history'
+      ?item.stopped?'已停止 · 未完成':item.complete?'已完成':'未完成'
+      :'已完成';
+    const url=safePostUrl(item.postUrl);
+    return `<details class="checkLogItem" id="checkLog-${index}">
+      <summary>
+        <span><b>${path}</b><small>${esc(scanDate(Date.parse(item.at)))} · ${state}</small></span>
+        <span class="checkLogCounts">
+          <i class="high">高 ${counts.high}</i><i class="medium">中 ${counts.medium}</i>
+          <i class="low">低 ${counts.low}</i><i class="info">提示 ${counts.info}</i>
+        </span>
+      </summary>
+      <div class="checkLogBody">
+        <p>${esc(item.summary)}</p>
+        <p class="checkMeta">${esc(item.scopeLabel)}</p>
+        ${item.stats?renderHistoryStats(item.stats):''}
+        ${item.findingsTruncated?'<p class="checkMeta">风险条目超过 800 项，历史记录仅显示摘要。</p>':''}
+        ${item.categories?.length?`<p class="checkMeta">风险类别：${item.categories.map(category=>esc(riskCategoryLabel(category))).join('、')}</p>`:''}
+        ${url?`<a class="checkLinkButton" href="${esc(url)}" target="_blank" rel="noopener noreferrer">打开原帖</a>`:''}
+      </div>
+    </details>`;
+  }).join('')}</section>`;
+}
+function checkModeContent(){
+  return checkMode==='link'?linkSection():
+    checkMode==='history'?historySection():
+    checkMode==='draft'?draftSection():checkLogSection();
+}
+function checkView(){
+  const modes:CheckMode[]=['link','history','draft','log'];
+  return `<div class="section-head"><h2>帖子检测</h2><span>${account?'@'+esc(account):'本机检测'}</span></div>
+    <div id="checkPage" class="checkPage">
+      <div class="checkModes segment" role="group" aria-label="检测类型">${modes.map(mode=>
+        `<button type="button" data-check-mode="${mode}" class="${checkMode===mode?'on':''}" aria-pressed="${checkMode===mode}">${checkModeLabel(mode)}</button>`).join('')}</div>
+      <div id="checkModeArea">${checkModeContent()}</div>
+    </div>`;
+}
+function localizeCheck(root:Element|null){
+  if(root && english(settings)) localize(root);
+}
+function renderCheckModeArea(){
+  const host=document.querySelector<HTMLElement>('#checkModeArea');
+  if(!host||tab!=='check') return;
+  host.innerHTML=checkModeContent();
+  localizeCheck(host);
+}
+function renderDraftResultArea(){
+  const host=document.querySelector<HTMLElement>('#draftResultArea');
+  if(!host) return;
+  host.innerHTML=draftResultSection();
+  localizeCheck(host);
+}
+function renderCheckLogArea(){
+  if(tab!=='check'||checkMode!=='log') return;
+  const host=document.querySelector<HTMLElement>('#checkModeArea');
+  if(!host) return;
+  host.innerHTML=checkLogSection();
+  localizeCheck(host);
+}
+function updateHistoryDom(){
+  if(tab!=='check'||checkMode!=='history') return;
+  const progress=document.querySelector<HTMLElement>('#historyProgress');
+  if(progress){
+    progress.innerHTML=historyProgressSection();
+    localizeCheck(progress);
+  }
+  const result=document.querySelector<HTMLElement>('#historyResultArea');
+  if(result){
+    result.innerHTML=historyResultSection();
+    localizeCheck(result);
+  }
+  const start=document.querySelector<HTMLButtonElement>('#startHistoryCheck');
+  if(start) start.disabled=historyStartDisabled();
+  const stop=document.querySelector<HTMLButtonElement>('#stopHistoryCheck');
+  if(stop) stop.disabled=!historyJob?.busy||historyJob.stopping;
+}
+function resetCheckState(){
+  linkToken++;
+  linkBusy=false;
+  linkJob=null;
+  linkInput='';
+  linkReport=null;
+  linkNotice='';
+  linkError='';
+  window.clearTimeout(linkPollTimer);
+  draftState.token++;
+  draftState.text='';
+  draftState.checkedText='';
+  draftState.report=null;
+  window.clearTimeout(draftState.timer);
+  draftState.timer=0;
+  historyToken++;
+  historyTarget='100';
+  historyCustomCount='';
+  historyRange='30';
+  historyStartDate='';
+  historyTo='';
+  historyJob=null;
+  historyError='';
+  window.clearTimeout(historyPollTimer);
+  linkAppliedJobId=0;
+  historyAppliedJobId=0;
+  checkReports=[];
+}
+function scheduleDraftCheck(){
+  window.clearTimeout(draftState.timer);
+  draftState.timer=0;
+  if(!settings.draftAutoCheck) return;
+  draftState.timer=window.setTimeout(()=>{
+    draftState.timer=0;
+    runDraftCheck(false);
+  },DRAFT_CHECK_DELAY_MS);
+}
+function runDraftCheck(manual=false){
+  if(manual&&!settings.draftManualCheck) return;
+  if(!manual&&!settings.draftAutoCheck) return;
+  window.clearTimeout(draftState.timer);
+  draftState.timer=0;
+  const token=++draftState.token;
+  const text=draftState.text;
+  const report=checkDraft(text);
+  if(token!==draftState.token||draftState.text!==text) return;
+  draftState.checkedText=text;
+  draftState.report=report;
+  renderDraftResultArea();
+}
+async function copyText(value:string){
+  try{
+    await navigator.clipboard.writeText(value);
+    return true;
+  }catch{
+    const area=document.createElement('textarea');
+    area.value=value;
+    area.style.position='fixed';
+    area.style.opacity='0';
+    document.body.append(area);
+    area.select();
+    let ok=false;
+    try{ok=document.execCommand('copy');}catch{ok=false;}
+    area.remove();
+    return ok;
+  }
+}
+async function copySuggestion(id:string){
+  const scope=document.querySelector<HTMLElement>('[data-copy-suggestion="'+CSS.escape(id)+'"]')
+    ?.closest<HTMLElement>('.checkReport')?.dataset.checkScope;
+  const finding=activeCheckFinding(id,scope);
+  if(!finding?.suggestion) return;
+  const ok=await copyText(label(finding.suggestion));
+  const feedback=document.querySelector<HTMLElement>('[role=status]');
+  if(!feedback) return;
+  const text=label(ok?'已复制建议':'复制失败，请手动选择建议文字');
+  feedback.textContent=text;
+  window.setTimeout(()=>{if(feedback.textContent===text) feedback.textContent='';},1800);
+}
+function applyLinkSnapshot(snapshot:CheckSnapshot){
+  const result=snapshot.result;
+  if(!result) return false;
+  if(snapshot.id && snapshot.id===linkAppliedJobId) return false;
+  linkAppliedJobId=snapshot.id??0;
+  linkBusy=false;
+  linkJob=null;
+  if(result.ok&&result.kind==='post'){
+    linkReport=result.report;
+    linkError='';
+    linkNotice=result.notice||(result.truncated?'正文不完整：仅检查可读片段，未按全文通过。':'');
+  }else{
+    linkReport=null;
+    linkNotice='';
+    linkError=!result.ok?checkErrorText(result):'检测结果类型不符';
+  }
+  if(checkMode==='link') renderCheckModeArea();
+  else if(checkMode==='history') updateHistoryDom();
+  return true;
+}
+async function pollLinkJob(accountName:string,token:number){
+  const snapshot=await browser.runtime.sendMessage({type:'checkStatus',account:accountName}).catch(()=>null) as CheckSnapshot|null;
+  if(token!==linkToken||accountName!==account) return;
+  if(!snapshot){
+    linkBusy=false;
+    linkJob=null;
+    linkError='检测中断，请重试';
+    if(checkMode==='link') renderCheckModeArea();
+    else if(checkMode==='history') updateHistoryDom();
+    return;
+  }
+  linkJob=snapshot;
+  const progress=document.querySelector<HTMLElement>('#linkProgress');
+  if(progress){
+    progress.textContent=label(snapshot.progress?.phase||snapshot.message||'正在检测');
+  }
+  if(snapshot.result){
+    applyLinkSnapshot(snapshot);
+    return;
+  }
+  if(!snapshot.busy){
+    linkBusy=false;
+    linkJob=null;
+    linkError='检测已中止';
+    if(checkMode==='link') renderCheckModeArea();
+    else if(checkMode==='history') updateHistoryDom();
+    return;
+  }
+  linkPollTimer=window.setTimeout(()=>void pollLinkJob(accountName,token),300);
+}
+async function runLinkCheck(){
+  if(linkBusy) return;
+  const parsed=parsePostUrl(linkInput);
+  linkError='';
+  linkNotice='';
+  linkReport=null;
+  if(!parsed.ok){
+    linkError='无效链接：'+parsed.error;
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  if(!account){
+    linkError='请先打开已登录的 X 页面';
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  if(paused){
+    linkError='采集已暂停，请先恢复采集';
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  if(historyJob?.busy){
+    linkError='历史检测正在进行，请等待结束或先停止';
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  const token=++linkToken;
+  linkBusy=true;
+  linkJob={busy:true,stopping:false,kind:'post',account,progress:null,message:'准备读取帖子'};
+  if(checkMode==='link') renderCheckModeArea();
+  const started=await browser.runtime.sendMessage({
+    type:'postCheck',account,postId:parsed.postId,...(parsed.author?{author:parsed.author}:{}),
+  }).catch(()=>null) as ({ok:true}&CheckSnapshot)|{ok:false;error:string}|null;
+  if(token!==linkToken) return;
+  if(!started||!started.ok){
+    linkBusy=false;
+    linkJob=null;
+    linkError=started&&'error' in started?started.error:'无法启动检测，请刷新页面后重试';
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  linkJob=started;
+  linkAppliedJobId=0;
+  void pollLinkJob(account,token);
+}
+function resolveHistoryParams():
+  |{ok:true;count:number;sinceMs:number;untilMs?:number;rangeLabel:string}
+  |{ok:false;error:string}{
+  const count=historyTarget==='custom'?Number(historyCustomCount):Number(historyTarget);
+  if(!Number.isSafeInteger(count)||count<1||count>500) return {ok:false,error:'目标数量需为 1–500 的整数'};
+  if(historyRange==='custom'){
+    const from=Date.parse(historyStartDate+'T00:00:00');
+    const to=Date.parse(historyTo+'T23:59:59.999');
+    if(!historyStartDate||!historyTo||!Number.isFinite(from)||!Number.isFinite(to)) return {ok:false,error:'请选择有效的开始和结束日期'};
+    if(to<from) return {ok:false,error:'结束日期不能早于开始日期'};
+    return {ok:true,count,sinceMs:from,untilMs:to,rangeLabel:`${historyStartDate} 至 ${historyTo}`};
+  }
+  const days=Number(historyRange);
+  return {ok:true,count,sinceMs:Date.now()-days*86400000,rangeLabel:`最近 ${days} 天`};
+}
+async function pollHistoryJob(accountName:string,token:number){
+  const snapshot=await browser.runtime.sendMessage({type:'checkStatus',account:accountName}).catch(()=>null) as CheckSnapshot|null;
+  if(token!==historyToken||accountName!==account) return;
+  if(!snapshot){
+    historyJob=null;
+    historyError='检测中断，请重试';
+    updateHistoryDom();
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  historyJob=snapshot;
+  if(snapshot.result){
+    if(!snapshot.id||snapshot.id!==historyAppliedJobId){
+      historyAppliedJobId=snapshot.id??0;
+      updateHistoryDom();
+      if(checkMode==='link') renderCheckModeArea();
+    }
+    return;
+  }
+  updateHistoryDom();
+  if(!snapshot.busy){
+    historyJob=null;
+    historyError='检测已中止';
+    updateHistoryDom();
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  historyPollTimer=window.setTimeout(()=>void pollHistoryJob(accountName,token),300);
+}
+async function startHistoryCheck(){
+  if(historyJob?.busy||linkBusy) return;
+  historyError='';
+  const params=resolveHistoryParams();
+  if(!params.ok){
+    historyError=params.error;
+    updateHistoryDom();
+    return;
+  }
+  if(!account){
+    historyError='请先打开已登录的 X 页面';
+    updateHistoryDom();
+    return;
+  }
+  if(paused){
+    historyError='采集已暂停，请先恢复采集';
+    updateHistoryDom();
+    return;
+  }
+  const token=++historyToken;
+  historyJob={busy:true,stopping:false,kind:'history',account,progress:null,message:'准备读取历史帖'};
+  updateHistoryDom();
+  const started=await browser.runtime.sendMessage({
+    type:'historyCheck',account,count:params.count,sinceMs:params.sinceMs,
+    ...(params.untilMs!==undefined?{untilMs:params.untilMs}:{}),
+    rangeLabel:params.rangeLabel,
+  }).catch(()=>null) as ({ok:true}&CheckSnapshot)|{ok:false;error:string}|null;
+  if(token!==historyToken) return;
+  if(!started||!started.ok){
+    historyJob=null;
+    historyError=started&&'error' in started?started.error:'无法启动检测，请刷新页面后重试';
+    updateHistoryDom();
+    if(checkMode==='link') renderCheckModeArea();
+    return;
+  }
+  historyJob=started;
+  historyAppliedJobId=0;
+  updateHistoryDom();
+  void pollHistoryJob(account,token);
+}
+async function resumeCheckFromBackground(accountName:string){
+  if(!accountName||tab!=='check'||checkResumeBusy) return;
+  checkResumeBusy=true;
+  try{
+    const snapshot=await browser.runtime.sendMessage({type:'checkStatus',account:accountName})
+      .catch(()=>null) as CheckSnapshot|null;
+    if(!snapshot||accountName!==account||tab!=='check') return;
+    if(snapshot.kind==='post'){
+      if(snapshot.busy){
+        if(linkBusy||linkJob?.busy) return;
+        linkAppliedJobId=0;
+        linkBusy=true;
+        linkError='';
+        linkJob=snapshot;
+        if(checkMode==='link') renderCheckModeArea();
+        else if(checkMode==='history') updateHistoryDom();
+        const token=++linkToken;
+        void pollLinkJob(accountName,token);
+      }else if(snapshot.result&&(!snapshot.id||snapshot.id!==linkAppliedJobId)){
+        linkJob=snapshot;
+        applyLinkSnapshot(snapshot);
+      }
+      return;
+    }
+    if(snapshot.kind==='history'){
+      if(snapshot.busy){
+        if(historyJob?.busy) return;
+        historyAppliedJobId=0;
+        historyError='';
+        historyJob=snapshot;
+        updateHistoryDom();
+        if(checkMode==='link') renderCheckModeArea();
+        const token=++historyToken;
+        void pollHistoryJob(accountName,token);
+      }else if(snapshot.result&&(!snapshot.id||snapshot.id!==historyAppliedJobId)){
+        historyJob=snapshot;
+        historyAppliedJobId=snapshot.id??0;
+        updateHistoryDom();
+        if(checkMode==='link') renderCheckModeArea();
+      }
+    }
+  }finally{
+    checkResumeBusy=false;
+  }
+}
+async function stopHistoryCheck(){
+  if(!account||!historyJob?.busy||historyJob.stopping) return;
+  historyJob={...historyJob,stopping:true,message:'正在停止'};
+  updateHistoryDom();
+  await browser.runtime.sendMessage({type:'stopCheck',account}).catch(()=>false);
+}
+function replaceDraftFinding(id:string){
+  const report=draftState.report;
+  if(!report||draftState.checkedText!==draftState.text) return;
+  const finding=report.findings.find(item=>item.id===id);
+  if(!finding) return;
+  const replacement=replacementForDraft(draftState.text,draftState.checkedText,finding);
+  if(replacement===null) return;
+  const nextText=english(settings)
+    ?replacement.replaceAll('[已移除可疑链接，请核对来源]','[Suspicious link removed; verify the source]')
+    :replacement;
+  draftState.token++;
+  draftState.text=nextText;
+  draftState.checkedText='';
+  draftState.report=null;
+  const input=document.querySelector<HTMLTextAreaElement>('#draftInput');
+  if(input) input.value=nextText;
+  renderDraftResultArea();
+  if(settings.draftAutoCheck) scheduleDraftCheck();
+}
+
 function settingsView(): string {
   const omit = omitMultiplier(enrich(feed()),settings.mode);
   const w = weightsFor(settings.mode, false, omit, settings.weights);
@@ -975,6 +1745,12 @@ function settingsView(): string {
     <p class="disclaimer">回关、关注和取关会复用当前已登录 X 页面静默完成，不打开新标签，也不切换页面。白名单、忽略和备注只保存在本机，不会修改 X。</p>
     <p class="disclaimer">批量操作过多可能导致账号受限，请按需逐个使用。</p>
     </section>${displayView(settings)}
+    <section class="sheet checkSettings"><h3>帖子检测</h3>
+    <label class="auto"><span>草稿自动检查<small>停止输入片刻后在本地检查</small></span><input type="checkbox" data-toggle="draftAutoCheck" ${settings.draftAutoCheck?'checked':''}></label>
+    <label class="auto"><span>草稿手动检查<small>允许点击按钮立即检查</small></span><input type="checkbox" data-toggle="draftManualCheck" ${settings.draftManualCheck?'checked':''}></label>
+    <label class="auto"><span>发布前高风险提醒<small>发现高风险时显示醒目提醒，不拦截发布</small></span><input type="checkbox" data-toggle="draftPublishWarning" ${settings.draftPublishWarning?'checked':''}></label>
+    <p class="disclaimer">草稿检测只在本机当前页面运行，不上传、不改写，也不写入历史或备份。</p>
+    </section>
     <details id="filterOptions"><summary>高级筛选</summary>${filtersView(settings)}</details>
     <details id="scoreOptions"><summary>评分与爆款规则</summary><section class="sheet"><h3>评分模式</h3>
     <div class="segment vertical">${(Object.keys(modeNames) as Mode[]).map(m =>
@@ -1014,6 +1790,7 @@ let page = 'feed';
 type Total={count:number;approx:boolean;at:number};
 let total:Total|undefined;
 const inPanel=location.search==='?panel';
+const canPanel=supportsSidePanel(browser);
 document.documentElement.classList.toggle('side',inPanel);
 function totalText(){
   return total?(total.approx?'≈':'')+formatNumber(total.count):'—';
@@ -1111,14 +1888,50 @@ function personHeader(p:Person) {
 }
 let following='';
 let followRevision=0;
+let followPoll=0;
 type FollowStatus={
   target:string;busy:boolean;ok?:boolean;intent?:'followBack'|'follow'|'unfollow';at:number;
 };
+function clearFollowPoll(){
+  if(followPoll){window.clearTimeout(followPoll);followPoll=0;}
+}
+function validFollowStatus(value:unknown):value is FollowStatus{
+  if(!value||typeof value!=='object') return false;
+  const status=value as Partial<FollowStatus>;
+  return typeof status.target==='string'&&status.target.length>0&&
+    typeof status.busy==='boolean'&&typeof status.at==='number'&&Number.isFinite(status.at);
+}
+function followStatusFromBackground(user:string){
+  return new Promise<FollowStatus|null|undefined>(resolve=>{
+    const timer=window.setTimeout(()=>resolve(undefined),1500);
+    void browser.runtime.sendMessage({type:'followStatus',account:user}).then(value=>{
+      window.clearTimeout(timer);
+      if(value===undefined) resolve(undefined);
+      else if(value===null||validFollowStatus(value)) resolve(value);
+      else resolve(undefined);
+    },()=>{
+      window.clearTimeout(timer);
+      resolve(undefined);
+    });
+  });
+}
 async function restoreFollow(){
+  clearFollowPoll();
   const id=++followRevision;
+  const user=account;
+  if(!user) return;
   const key='follow:'+account;
-  const status=(await browser.storage.session.get(key))[key] as FollowStatus|undefined;
-  if(id!==followRevision) return;
+  let status:FollowStatus|null|undefined=await followStatusFromBackground(user);
+  if(status===undefined&&supportsSessionStorage(browser)){
+    try{
+      const stored=(await browser.storage.session.get(key))[key];
+      status=validFollowStatus(stored)?stored:null;
+    }catch{
+      status=null;
+    }
+  }
+  status??=null;
+  if(id!==followRevision||account!==user) return;
   if(!status || Date.now()-status.at>60000){
     const wasBusy=!!following;
     following='';
@@ -1136,6 +1949,11 @@ async function restoreFollow(){
   document.querySelector('[role=status]')!.textContent=status.busy?'':status.ok
     ?followLabel(success)+' @'+status.target
     :label(failure)+' @'+status.target;
+  if(status.busy){
+    followPoll=window.setTimeout(()=>{
+      if(id===followRevision&&account===user) void restoreFollow();
+    },1000);
+  }
   if(tab==='people'||tab==='home') renderPanel(false);
 }
 browser.storage.onChanged.addListener((changes,area)=>{
@@ -1297,7 +2115,8 @@ function categoryEmptyView(){
 }
 function personActions(p:Person){
   const info=metaOf(p),white=info?.white===true,ignored=info?.ignored===true;
-  const canUnfollow=category==='abnormal'&&inCategoryList(p,'following');
+  const canUnfollow=(category==='abnormal'||category==='unfollowed')&&
+    inCategoryList(p,'following');
   const busy=following===p.handle;
   return `<div class="personActions">
     ${followButton(p)}
@@ -1557,9 +2376,11 @@ function homeView(){
       <span class="identity"><b>${esc(p.name||p.handle)}</b><small>@${esc(p.handle)}</small></span>
       ${mutual(p)?`<span class="bv-mutual">⇄ ${en?'Mutual':'已互关'}</span>`:followButton(p)}
     </div>`).join('');
-  const hint=scan?.busy?scan.message:!account||paused?'':!state&&!scan?.message?
-    (en?'Refresh to read both lists':'点击刷新，读取粉丝和关注名单'):
-    state&&(!state.complete||newerPartialExists())?(en?'Incomplete scan':'名单未完整读取'): '';
+  const hint=scan?.busy?scan.message:
+    !account||paused?''
+      :scan?.message?scan.message
+      :!state?(en?'Refresh to read both lists':'点击刷新，读取粉丝和关注名单')
+      :state&&(!state.complete||newerPartialExists())?(en?'Incomplete scan':'名单未完整读取'): '';
   return `<div class="bv-home">
     <div class="bv-top">
       <h1>${drawing('bird')}<span>BeyondV</span></h1>
@@ -1572,7 +2393,7 @@ function homeView(){
         ${scan?.busy?'扫描中':en?'Refresh':'刷新'}
       </button>
     </div>
-    <div class="bv-hint" role="note">${esc(hint)}</div>
+    <div class="bv-hint scanStatus" role="note" aria-live="polite">${esc(hint)}</div>
     <div class="bv-counts">
       <button ${link('followers')}><strong>${number('followers')}</strong>粉丝</button>
       <button ${link('following')}><strong>${number('following')}</strong>${en?'Following':'关注'}</button>
@@ -1585,12 +2406,12 @@ function homeView(){
     <div class="bv-tools">
       <button data-home-tab="rank">${drawing('rank')}榜单</button>
       <button data-home-tab="analysis">${drawing('analysis')}分析</button>
+      <button data-home-tab="check">${drawing('check')}检测</button>
       <button data-home-tab="compare">${drawing('compare')}对比</button>
     </div>
     <div class="bv-latest"><h2>${en?'Latest followers':'最新粉丝'}</h2><button data-category="followers">${en?'View all':'查看全部'} ›</button></div>
     ${snapshotTime?`<p class="bv-time">${en?'List as of':'名单截至'} ${snapshotTime}</p>`:''}
     ${recent||`<p class="bv-empty">${en?'No followers loaded':'尚未读到粉丝名单'}</p>`}
-    ${!scan?.busy&&scan?.message?scanMessage():''}
   </div>`;
 }
 
@@ -1620,6 +2441,7 @@ function renderPanel(animate = true): void {
     tab==='context' ? contextView() :
     tab==='rank' ? rankView() :
     tab==='analysis' ? analysisView() :
+    tab==='check' ? checkView() :
     tab==='compare' ? compareView() : settingsView()
   );
   const signature=settings.language+settings.theme+html;
@@ -1627,6 +2449,14 @@ function renderPanel(animate = true): void {
   lastHtml = signature;
   const input=panel.querySelector<HTMLInputElement>('#find');
   const caret=input && input===document.activeElement ? input.selectionStart : null;
+  const active = panel.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+  const activeId = active?.id ?? '';
+  const activeMode = active?.dataset.checkMode ?? '';
+  const selectionStart = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+    ? active.selectionStart : null;
+  const selectionEnd = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+    ? active.selectionEnd : null;
+  const scrollTop = panel.scrollTop;
   const open=[...panel.querySelectorAll('details[open][id]')].map(el=>el.id);
   panel.innerHTML = html;
   for(const id of open) panel.querySelector('details#'+id)?.setAttribute('open','');
@@ -1642,7 +2472,7 @@ function renderPanel(animate = true): void {
   document.querySelector('.dock')?.setAttribute('aria-label',en?'Navigation':'主导航');
   document.querySelector<HTMLButtonElement>('.go-home')!.title=(en?'Local only':'仅本机')+' · '+browser.runtime.getManifest().version;
   for(const el of document.querySelectorAll<HTMLElement>('.dock [data-tab]')){
-    const label=({rank:'榜单',analysis:'分析',compare:'对比',settings:'设置',context:page.startsWith('post:')?'详情':'主页'} as Record<string,string>)[el.dataset.tab!];
+    const label=({rank:'榜单',analysis:'分析',check:'检测',compare:'对比',settings:'设置',context:page.startsWith('post:')?'详情':'主页'} as Record<string,string>)[el.dataset.tab!];
     if(label) el.textContent=en?translate(label):label;
   }
   document.querySelector('.go-home small')!.textContent=en?'Home':'首页';
@@ -1650,6 +2480,19 @@ function renderPanel(animate = true): void {
   if(en) localize(panel);
   const next=panel.querySelector<HTMLInputElement>('#find');
   if(next && caret!==null) {next.focus({preventScroll:true});next.setSelectionRange(caret,caret);}
+  if(activeId){
+    const restored=panel.querySelector<HTMLElement>('#'+CSS.escape(activeId));
+    if(restored){
+      restored.focus({preventScroll:true});
+      if((restored instanceof HTMLInputElement||restored instanceof HTMLTextAreaElement)&&
+          selectionStart!==null&&selectionEnd!==null){
+        try{restored.setSelectionRange(selectionStart,selectionEnd);}catch{}
+      }
+    }
+  }else if(activeMode){
+    panel.querySelector<HTMLElement>('[data-check-mode="'+CSS.escape(activeMode)+'"]')?.focus({preventScroll:true});
+  }
+  panel.scrollTop=scrollTop;
   panel.classList.toggle('quiet',!animate);
   panel.classList.remove('enter');
   if (!animate) return;
@@ -1680,6 +2523,7 @@ app.innerHTML = `
     <button data-tab="context" hidden></button>
     <button data-tab="rank">榜单</button>
     <button data-tab="analysis">分析</button>
+    <button data-tab="check">检测</button>
     <button data-tab="compare">对比</button>
     <button data-tab="settings">设置</button>
   </nav>
@@ -1689,18 +2533,30 @@ app.innerHTML = `
 
 const currentWindow=await browser.windows.getCurrent();
 const layoutButton=document.querySelector<HTMLButtonElement>('#layout')!;
+if(!canPanel){
+  layoutButton.hidden=true;
+  layoutButton.style.display='none';
+}
 layoutButton.onclick=async()=>{
+  if(!canPanel) return;
   layoutButton.disabled=true;
   try{
-    const opened=inPanel?Promise.resolve():browser.sidePanel.open({windowId:currentWindow.id!});
+    const opened=inPanel
+      ? Promise.resolve()
+      : typeof browser.sidePanel?.open==='function'
+        ? browser.sidePanel.open({windowId:currentWindow.id!})
+        : Promise.reject(Error('sidePanel'));
     const saved=browser.runtime.sendMessage({type:'layout',panel:!inPanel});
     await opened;
     if(!await saved) throw Error('layout');
-    if(inPanel) await browser.action.openPopup();
+    if(inPanel){
+      if(typeof browser.action?.openPopup!=='function') throw Error('popup');
+      await browser.action.openPopup();
+    }
     window.close();
   }catch{
     layoutButton.disabled=false;
-    document.querySelector('[role=status]')!.textContent='请点击工具栏图标重新打开';
+    document.querySelector('[role=status]')!.textContent=label('请点击工具栏图标重新打开');
   }
 };
 function sourceName(key: string) {
@@ -1793,11 +2649,13 @@ async function sync(force = false) {
     interactionData={totalEvents:0,users:0,inbound:0,outbound:0,reply:0,quote:0,mention:0,repost:0,nodes:[]};
     timelineLimit=80;
     following='';
+    clearFollowPoll();
     followRevision++;
     editingNote=null;
     showIgnored=false;
     onlyWhitelist=false;
     depthChosen=false;
+    resetCheckState();
     account=next;
     if(account) void restoreFollow();
     captured=[];
@@ -1805,8 +2663,9 @@ async function sync(force = false) {
     if (tab!=='settings') renderPanel(false);
   }
   statusLine = !result ? '请打开 X，更新扩展后请刷新原页' :
-    result.conflict ? '检测到不同账号，已停止采集。请等切号完成后刷新 X。' :
-    !next ? '无法确认账号，已停止采集。请展开 X 左侧导航，显示个人资料入口。' :
+    result.conflict || result.failed==='当前登录账号与页面账号不一致，已中止扫描'
+      ? '检测到不同账号，已停止采集。请等切号完成后刷新 X。' :
+    !next ? '无法确认账号，已停止采集。请刷新 X，或展开左侧导航，显示个人资料入口。' :
     result.failed==='quota' ? '保存失败 · 本地空间不足' :
     result.failed==='connection' ? '保存失败 · 后台连接中断，请重载扩展并刷新 X' :
     result.failed ? '保存失败 · 本地记录写入异常' :
@@ -1816,14 +2675,14 @@ async function sync(force = false) {
   showStatus();
   if((tab==='home'||tab==='analysis')&&ownerChanged&&!changed) renderPanel(false);
   if((tab==='home'||tab==='people') && (changed||switched||scan?.busy||force)) void scanState();
-  if (!next || (!force && !switched && !changed && !revisionChanged && Date.now()<refreshAt)) return;
+  if (!next || (!force && !switched && !changed && !revisionChanged && tab!=='check' && Date.now()<refreshAt)) return;
   if(reading) return;
   reading=true;
   const requestScope=scope;
   const key = 'posts:'+next;
   const data = await browser.storage.local.get([
     key,'people:'+next,'total:'+next,'relations:'+next,'partial:'+next,'history:'+next,
-    'meta:'+next,'mutual:'+next,'timeline:'+next,'interactions:'+next,
+    'meta:'+next,'mutual:'+next,'timeline:'+next,'interactions:'+next,'checks:'+next,
   ]).catch(()=>null);
   if(scope!==requestScope) return;
   reading=false;
@@ -1847,12 +2706,17 @@ async function sync(force = false) {
   interactionError=interactionStore.error||'';
   interactionComplete=interactionStore.complete===true;
   interactionEvents=interactionStore.events;
+  const nextCheckReports=pruneCompactCheckReports(data['checks:'+next]);
+  const checkReportsChanged=JSON.stringify(nextCheckReports)!==JSON.stringify(checkReports);
+  checkReports=nextCheckReports;
   relationStateCache=null;
   rebuildInteractionData();
   showStatus();
   captured = postsFrom(data[key]);
   refreshAt = Math.min(Date.now()+30000,new Date().setHours(24,0,0,0));
-  if (tab!=='settings') renderPanel(false);
+  if(checkReportsChanged) renderCheckLogArea();
+  if (tab!=='settings'&&tab!=='check') renderPanel(false);
+  if (tab==='check') void resumeCheckFromBackground(next);
 }
 async function control(action: {type:'clearAll'} | {type:'pause';paused:boolean} | {type:'clear';account:string} | {type:'read';account:string;handles:string[]}) {
   const result = await browser.runtime.sendMessage(action).catch(()=>null);
@@ -1872,6 +2736,12 @@ browser.storage.onChanged.addListener((changes,area)=>{
     if(JSON.stringify(next)!==JSON.stringify(settings)) {
       Object.assign(settings,next);
       if(!next.weights) delete settings.weights;
+      if(!next.draftAutoCheck){
+        window.clearTimeout(draftState.timer);
+        draftState.timer=0;
+      }else if(draftState.text&&draftState.checkedText!==draftState.text){
+        scheduleDraftCheck();
+      }
       renderPanel(false);
     }
   }
@@ -1895,6 +2765,11 @@ browser.storage.onChanged.addListener((changes,area)=>{
     interactionError=store.error||'';
     interactionComplete=store.complete===true;
     interactionEvents=store.events;
+  }
+  const checksChange=changes['checks:'+account];
+  if(checksChange){
+    checkReports=pruneCompactCheckReports(checksChange.newValue);
+    renderCheckLogArea();
   }
   const totalChange=changes['total:'+account];
   if(totalChange) total=totalChange.newValue as Total|undefined;
@@ -1973,6 +2848,7 @@ function focusNoteEditor(){
 for(const event of ['submit','click','change']) app.addEventListener(event,e=>{
   const target=e.target as HTMLElement;
   if(target.closest?.('[data-note-form],.personActions')) return;
+  if(target.closest?.('#checkPage')) return;
   if(event==='change' && target.dataset.option==='depth') depthChosen=true;
   if(command(e,settings)){save();renderPanel();}
 });
@@ -1993,6 +2869,33 @@ app.addEventListener('submit', e=>{
 });
 app.addEventListener('input', e=>{
   const input=e.target as HTMLInputElement;
+  if(input.id==='postLinkInput'){
+    linkInput=input.value;
+    return;
+  }
+  if(input.id==='draftInput'){
+    draftState.token++;
+    draftState.text=input.value;
+    draftState.checkedText='';
+    draftState.report=null;
+    window.clearTimeout(draftState.timer);
+    draftState.timer=0;
+    renderDraftResultArea();
+    if(settings.draftAutoCheck&&draftState.text) scheduleDraftCheck();
+    return;
+  }
+  if(input.id==='historyCustomCount'){
+    historyCustomCount=input.value;
+    return;
+  }
+  if(input.id==='historyFrom'){
+    historyStartDate=input.value;
+    return;
+  }
+  if(input.id==='historyTo'){
+    historyTo=input.value;
+    return;
+  }
   if(input.id!=='find') return;
   limit=50;
   search=input.value;
@@ -2001,6 +2904,70 @@ app.addEventListener('input', e=>{
   if(host){
     host.innerHTML=personRows();
     if(english(settings)) localize(host);
+  }
+});
+
+app.addEventListener('submit', e=>{
+  const form=(e.target as HTMLElement).closest<HTMLFormElement>('#linkCheckForm');
+  if(!form) return;
+  e.preventDefault();
+  const input=form.querySelector<HTMLInputElement>('#postLinkInput');
+  if(input) linkInput=input.value;
+  void runLinkCheck();
+});
+
+app.addEventListener('click', e=>{
+  const target=e.target as HTMLElement;
+  const modeButton=target.closest<HTMLButtonElement>('[data-check-mode]');
+  if(modeButton){
+    checkMode=modeButton.dataset.checkMode as CheckMode;
+    for(const button of document.querySelectorAll<HTMLButtonElement>('[data-check-mode]')){
+      const active=button.dataset.checkMode===checkMode;
+      button.classList.toggle('on',active);
+      button.setAttribute('aria-pressed',String(active));
+    }
+    renderCheckModeArea();
+    return;
+  }
+  const targetButton=target.closest<HTMLButtonElement>('[data-history-target]');
+  if(targetButton){
+    const value=targetButton.dataset.historyTarget as typeof historyTarget;
+    historyTarget=value;
+    renderCheckModeArea();
+    document.querySelector<HTMLButtonElement>('[data-history-target="'+CSS.escape(value)+'"]')?.focus({preventScroll:true});
+    return;
+  }
+  const rangeButton=target.closest<HTMLButtonElement>('[data-history-range]');
+  if(rangeButton){
+    const value=rangeButton.dataset.historyRange as typeof historyRange;
+    historyRange=value;
+    renderCheckModeArea();
+    document.querySelector<HTMLButtonElement>('[data-history-range="'+CSS.escape(value)+'"]')?.focus({preventScroll:true});
+    return;
+  }
+  if(target.closest('#startHistoryCheck')){
+    void startHistoryCheck();
+    return;
+  }
+  if(target.closest('#stopHistoryCheck')){
+    void stopHistoryCheck();
+    return;
+  }
+  if(target.closest('#checkDraftNow')){
+    runDraftCheck(true);
+    return;
+  }
+  const copyButton=target.closest<HTMLButtonElement>('[data-copy-suggestion]');
+  if(copyButton){
+    const id=copyButton.dataset.copySuggestion;
+    if(id) void copySuggestion(id);
+    return;
+  }
+  const replaceButton=target.closest<HTMLButtonElement>('[data-replace-draft]');
+  if(replaceButton){
+    const id=replaceButton.dataset.replaceDraft;
+    if(id) replaceDraftFinding(id);
+    return;
   }
 });
 
@@ -2200,6 +3167,7 @@ app.addEventListener('click', e => {
     if(tab==='people'||tab==='home'){selectCategory('followers');void scanState();}
     if(tab==='rank'&&rankSource==='hot') void ensureGlobalHot();
     if(tab==='rank'&&rankSource==='creators') void ensureCreators();
+    if(tab==='check') void sync(true);
     document.querySelector('#panel')!.scrollTop=0;
     showStatus();
     renderTabs();

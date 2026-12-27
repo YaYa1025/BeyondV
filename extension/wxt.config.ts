@@ -3,7 +3,7 @@ import { defineConfig } from 'wxt';
 export default defineConfig({
   manifest: {
     name: 'BeyondV',
-    version: '0.1.18',
+    version: '0.2.1',
     // Keep the unpacked extension identity stable when a new version folder is
     // loaded, so chrome.storage.local survives future local upgrades.
     key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1bgjBCJQAG+B5UHVQV8igo9TYQ1p/R53TQuQfW6CfcdcZ0OhjEX/hdIqLR9rlt1D3NbjUeGFOGD6AhAbskevN+WJ6fDXxPVTRcmYwE5ZtJZ3+UAmhxOgKejHDjOdzpel0XTXVdesZrmtNlsJ4DFJayxLxkCdigqRaPVwaWm6cN+olf8NO8RwVf9MnOMxj67JIb28w/RNL+kqSZ/IzUfqRwAcMIvXXsA5pmCmVn6oIZ0h8D36n9DSfE/3JVFb9zGL+b9I11Z2Vxm4Q89s5oe1U3osjTEMe9jYvRd6rJ8eA7dSu8OYxJoIidTtmu9fF4JBQGuLst6OD0NpO2tYJvpyKQIDAQAB',

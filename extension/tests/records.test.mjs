@@ -120,6 +120,146 @@ test('今日加载 100、看见 60、连续停留 20，跨日重置',async()=>{
   assert.deepEqual(['loaded','visible','deep'].map(d=>today(list,time,d).length),[100,60,20]);
   assert.equal(today(list,time+86400000,'loaded').length,0);
 });
+
+test('全文记录保留完整正文，后续页面摘要不能覆盖',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>time+60000);
+  const send=item=>write({type:'sample',account:'alice',items:[item],sampledAt:item.sampledAt,fans:{}});
+  const full='完整正文'.repeat(200);
+  await send({...post('1',0,100),text:'页面摘要',textKind:'excerpt',excerpt:'页面摘要'});
+  await send({...post('1',1000,100),text:full,textKind:'full',excerpt:full.slice(0,180)});
+  assert.equal(db['posts:alice'].length,1);
+  assert.equal(db['posts:alice'][0].text,full);
+  assert.equal(db['posts:alice'][0].textKind,'full');
+  assert.equal(db['posts:alice'][0].excerpt,full.slice(0,180));
+
+  await send({...post('1',2000,100),text:'新的页面摘要',textKind:'excerpt',excerpt:'新的页面摘要'});
+  assert.equal(db['posts:alice'].length,1);
+  assert.equal(db['posts:alice'][0].text,full);
+  assert.equal(db['posts:alice'][0].textKind,'full');
+
+  await send({...post('1',3000,180),text:'新的页面摘要',textKind:'excerpt',excerpt:'新的页面摘要'});
+  assert.equal(db['posts:alice'].length,2);
+  assert.equal(db['posts:alice'].at(-1).views,180);
+  assert.equal(db['posts:alice'].at(-1).text,full);
+  assert.equal(db['posts:alice'].at(-1).textKind,'full');
+});
+
+test('旧版仅摘要记录遇到无正文样本时仍保持合法可导出',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const {exportBeyondVBackup}=await import('../lib/backup.ts');
+  const db={};
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>time+60000);
+  const send=item=>write({type:'sample',account:'alice',items:[item],sampledAt:item.sampledAt,fans:{}});
+  const legacy=post('1',0,100);
+  delete legacy.textKind;
+  await send({...legacy,excerpt:'旧版摘要'});
+  await send({...post('1',1000,150),textKind:'unavailable'});
+  const row=db['posts:alice'].at(-1);
+  assert.equal(row.excerpt,'旧版摘要');
+  assert.equal(row.text,'旧版摘要');
+  assert.equal(row.textKind,'excerpt');
+  assert.doesNotThrow(()=>exportBeyondVBackup(db,time+60000));
+});
+
+test('DOM 摘要缺少数字作者编号时不能覆盖 API 全文和粉丝数',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>time+60000);
+  const send=item=>write({type:'sample',account:'alice',items:[item],sampledAt:item.sampledAt,fans:{}});
+  const full='API 完整正文'.repeat(150);
+  await send({...post('1',0,100),authorId:'2001',followers:42,text:full,textKind:'full',excerpt:full.slice(0,180)});
+  await send({...post('1',1000,100),authorId:'writer',username:'writer',followers:null,
+    text:'页面摘要',textKind:'excerpt',excerpt:'页面摘要'});
+  assert.equal(db['posts:alice'].length,1);
+  assert.equal(db['posts:alice'][0].authorId,'2001');
+  assert.equal(db['posts:alice'][0].followers,42);
+  assert.equal(db['posts:alice'][0].text,full);
+  assert.equal(db['posts:alice'][0].textKind,'full');
+});
+
+test('跨天保留已取得的全文，旧摘要升级为全文时触发更新',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  let clock=time+60000;
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>clock);
+  const send=(item,sampledAt)=>write({type:'sample',account:'alice',items:[{...item,sampledAt,seenAt:sampledAt}],sampledAt,fans:{}});
+  const full='跨天全文'.repeat(120);
+  await send({...post('1',0,100),text:full,textKind:'full',excerpt:full.slice(0,180)},iso(0));
+  clock=time+86400000+60000;
+  const nextDay=new Date(time+86400000).toISOString();
+  await send({...post('1',0,200),text:'次日的页面摘要',textKind:'excerpt',excerpt:'次日的页面摘要'},nextDay);
+  assert.equal(db['posts:alice'].length,2);
+  assert.equal(db['posts:alice'].at(-1).text,full);
+  assert.equal(db['posts:alice'].at(-1).textKind,'full');
+
+  await send({...post('2',0,300),text:'旧摘要',textKind:'excerpt',excerpt:'旧摘要'},nextDay);
+  await send({...post('2',1000,300),text:'升级后的全文'.repeat(80),textKind:'full',excerpt:'升级后的全文'},new Date(time+86400000+1000).toISOString());
+  assert.equal(db['posts:alice'].at(-1).textKind,'full');
+  assert.equal(db['posts:alice'].at(-1).text,'升级后的全文'.repeat(80));
+});
+test('同日 DOM 样本缺少粉丝数时保留已有作者粉丝数',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>time+60000);
+  const send=item=>write({type:'sample',account:'alice',items:[item],sampledAt:item.sampledAt,fans:{}});
+  await send({...post('1',0,100),authorId:'2001',followers:42});
+  await send({...post('1',1000,150),followers:null});
+  assert.equal(db['posts:alice'].length,2);
+  assert.equal(db['posts:alice'].at(-1).views,150);
+  assert.equal(db['posts:alice'].at(-1).followers,42);
+
+  await send({...post('1',1000,150),likes:9,followers:null});
+  assert.equal(db['posts:alice'].length,2);
+  assert.equal(db['posts:alice'].at(-1).likes,9);
+  assert.equal(db['posts:alice'].at(-1).followers,42);
+
+  await send({...post('1',2000,150),likes:9,followers:null});
+  assert.equal(db['posts:alice'].length,2);
+  assert.equal(db['posts:alice'].at(-1).likes,9);
+  assert.equal(db['posts:alice'].at(-1).followers,42);
+});
+test('相同浏览量下更新的作者粉丝数仍会写入',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>time+60000);
+  const send=item=>write({type:'sample',account:'alice',items:[item],sampledAt:item.sampledAt,fans:{}});
+  await send({...post('1',0,100),authorId:'2001',followers:42});
+  await send({...post('1',1000,100),authorId:'2001',followers:50});
+  assert.equal(db['posts:alice'].length,1);
+  assert.equal(db['posts:alice'][0].followers,50);
+  assert.equal(db['posts:alice'][0].followersAt,iso(1000));
+});
+test('跨天首条 DOM 样本继承已有作者粉丝数',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  let clock=time+60000;
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>clock);
+  const send=(item,sampledAt)=>write({type:'sample',account:'alice',items:[{...item,sampledAt,seenAt:sampledAt}],sampledAt,fans:{}});
+  await send({...post('1',0,100),authorId:'2001',followers:42},iso(0));
+  clock=time+86400000+60000;
+  const nextDay=new Date(time+86400000).toISOString();
+  await send({...post('1',0,200),followers:null},nextDay);
+  assert.equal(db['posts:alice'].length,2);
+  assert.equal(db['posts:alice'].at(-1).followers,42);
+  assert.equal(db['posts:alice'].at(-1).followersAt,iso(0));
+});
+test('较晚 DOM 摘要后到达的较早 API 全文会升级记录',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={};
+  const write=createWriter({get:async()=>structuredClone(db),set:async data=>Object.assign(db,structuredClone(data))},()=>time+60000);
+  const send=item=>write({type:'sample',account:'alice',items:[item],sampledAt:item.sampledAt,fans:{}});
+  await send({...post('1',1000,100),authorId:'writer',followers:null,text:'页面摘要',textKind:'excerpt',excerpt:'页面摘要'});
+  const full='较早接口到达的完整正文'.repeat(120);
+  await send({...post('1',0,100),authorId:'2001',followers:42,text:full,textKind:'full',excerpt:full.slice(0,180)});
+  assert.equal(db['posts:alice'].length,1);
+  assert.equal(db['posts:alice'][0].authorId,'2001');
+  assert.equal(db['posts:alice'][0].followers,42);
+  assert.equal(db['posts:alice'][0].text,full);
+  assert.equal(db['posts:alice'][0].textKind,'full');
+  assert.equal(db['posts:alice'][0].sampledAt,iso(1000));
+});
 test('组合筛选严格处理粉丝和倍数边界，缺失不命中',async()=>{
   const {matches,preferences}=await import('../lib/preferences.ts');
   const s=preferences({quick:'custom',filter:{badge:'none',fans:5000,views:10000,hours:1,ratio:20,rate:0.01}});
@@ -306,4 +446,74 @@ test('独占任务与普通写入共用同一队列，后续写入读取导入�
   ]);
   assert.equal(db.imported,true);
   assert.equal(db.paused,false);
+});
+
+test('检测报告按账号合并，暂停和守卫失败时不写入，清理覆盖全部报告',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const db={settings:{days:365},paused:false};
+  const write=createWriter({
+    get:async()=>structuredClone(db),
+    set:async data=>Object.assign(db,structuredClone(data)),
+    remove:async key=>{delete db[key];},
+  },()=>time+60000);
+  const report=(id,at)=> ({
+    id,at:new Date(at).toISOString(),path:'link',rulesVersion:'bv-post-rules-1',
+    postId:'9001',authorHandle:'writer',postUrl:'https://x.com/writer/status/9001',
+    summary:'本次已检查范围内未发现明显风险',scopeLabel:'全文',
+    counts:{high:0,medium:0,low:0,info:0},categories:[],
+    officialStatus:'none',exposureStatus:'insufficient',complete:true,
+  });
+  const first=report('link:9001:a',time);
+  const second=report('link:9001:b',time+1000);
+  assert.equal(await write({type:'checkReport',account:'alice',report:first}),true);
+  assert.equal(db['checks:alice'].length,1);
+  assert.equal(await write({type:'checkReport',account:'alice',report:second}),true);
+  assert.deepEqual(db['checks:alice'].map(item=>item.id),['link:9001:b','link:9001:a']);
+  assert.equal(await write({
+    type:'checkReport',account:'alice',report:report('link:9001:c',time+2000),guard:async()=>false,
+  }),false);
+  assert.deepEqual(db['checks:alice'].map(item=>item.id),['link:9001:b','link:9001:a']);
+
+  db.paused=true;
+  assert.equal(await write({
+    type:'checkReport',account:'alice',report:report('link:9001:d',time+3000),
+  }),false);
+  assert.equal(db['checks:alice'].length,2);
+  await write({type:'clear',account:'alice'});
+  assert.equal('checks:alice' in db,false);
+
+  db.paused=false;
+  await write({type:'checkReport',account:'bob',report:report('link:9001:e',time+4000)});
+  db.paused=true;
+  await write({type:'clearAll'});
+  assert.equal('checks:bob' in db,false);
+});
+
+test('定期清理删除过期和损坏的检测报告',async()=>{
+  const {createWriter}=await import('../lib/records.ts');
+  const now=time+91*86400000;
+  const db={
+    settings:{days:365},
+    paused:false,
+    'checks:alice':[
+      {
+        id:'link:9001:old',at:new Date(time).toISOString(),path:'link',rulesVersion:'bv-post-rules-1',
+        summary:'旧报告',scopeLabel:'全文',counts:{high:0,medium:0,low:0,info:0},categories:[],
+        officialStatus:'none',exposureStatus:'insufficient',complete:true,
+      },
+      {
+        id:'link:9001:new',at:new Date(now-1000).toISOString(),path:'link',rulesVersion:'bv-post-rules-1',
+        summary:'新报告',scopeLabel:'全文',counts:{high:0,medium:0,low:0,info:0},categories:[],
+        officialStatus:'none',exposureStatus:'insufficient',complete:true,
+      },
+      {id:'broken'},
+    ],
+  };
+  const write=createWriter({
+    get:async()=>structuredClone(db),
+    set:async data=>Object.assign(db,structuredClone(data)),
+    remove:async key=>{delete db[key];},
+  },()=>now);
+  await write({type:'prune'});
+  assert.deepEqual(db['checks:alice'].map(item=>item.id),['link:9001:new']);
 });

@@ -302,6 +302,180 @@ test('替换模式只移除旧的受管业务键，不触碰临时和未知键',
   assert.equal(result.remove.includes('unknownKey'), false);
 });
 
+test('备份往返保留帖子全文、语言、链接、媒体说明和互动标记', () => {
+  const records = baseRecords();
+  const full = '备份中的完整正文'.repeat(120);
+  records['posts:alice'] = [{
+    ...observation('101'),
+    excerpt: full.slice(0, 180),
+    text: full,
+    textKind: 'full',
+    language: 'zh-CN',
+    links: ['https://example.com/a', 'https://example.com/b'],
+    mediaAlt: ['图表说明'],
+    hasMedia: true,
+    quoteId: '900',
+    isReply: true,
+    isQuote: true,
+  }];
+  const backup = exportBeyondVBackup(records, at);
+  const restored = validateBeyondVBackup(JSON.stringify(backup));
+  const row = restored.records['posts:alice'][0];
+  assert.equal(row.text, full);
+  assert.equal(row.textKind, 'full');
+  assert.equal(row.excerpt, full.slice(0, 180));
+  assert.equal(row.language, 'zh-CN');
+  assert.deepEqual(row.links, ['https://example.com/a', 'https://example.com/b']);
+  assert.deepEqual(row.mediaAlt, ['图表说明']);
+  assert.equal(row.hasMedia, true);
+  assert.equal(row.quoteId, '900');
+  assert.equal(row.isReply, true);
+  assert.equal(row.isQuote, true);
+
+  const unavailable = exportBeyondVBackup({
+    ...baseRecords(),
+    'posts:alice': [{...observation('101'), textKind: 'unavailable'}],
+  }, at);
+  assert.equal(
+    validateBeyondVBackup(JSON.stringify(unavailable)).records['posts:alice'][0].textKind,
+    'unavailable',
+  );
+});
+
+test('旧版备份缺少全文和扩展字段仍可恢复，非法新字段整体拒绝', () => {
+  const valid = exportBeyondVBackup(baseRecords(), at);
+  const restored = validateBeyondVBackup(JSON.stringify(valid));
+  assert.equal(restored.records['posts:alice'][0].text, undefined);
+  assert.equal(restored.records['posts:alice'][0].textKind, undefined);
+
+  const withText = (patch) => ({
+    ...valid,
+    records: {
+      ...valid.records,
+      'posts:alice': [{...observation('101'), ...patch}],
+    },
+  });
+  for (const value of [
+    withText({textKind: 'other'}),
+    withText({textKind: 'unavailable', text: '不应存在'}),
+    withText({textKind: 'unavailable', excerpt: '不应存在的摘要'}),
+    withText({textKind: 'full', text: '字'.repeat(20_001)}),
+    withText({textKind: 'excerpt', text: ''}),
+    withText({text: '缺少状态'}),
+    withText({language: '中文'}),
+    withText({links: ['javascript:alert(1)']}),
+    withText({links: ['https://example.com/a', 'ftp://example.com/b']}),
+    withText({mediaAlt: ['']}),
+    withText({hasMedia: 'yes'}),
+    withText({quoteId: 'abc'}),
+  ]) {
+    assert.throws(() => validateBeyondVBackup(value));
+    assert.throws(() => restoreBeyondVBackup(value, baseRecords()));
+  }
+});
+
+test('合并同位置帖子记录时全文不会被摘要覆盖', () => {
+  const full = '已有全文'.repeat(100);
+  const result = mergeImportedData({
+    'posts:alice': [{
+      ...observation('101'),
+      text: '页面摘要',
+      textKind: 'excerpt',
+      excerpt: '页面摘要',
+    }],
+  }, {
+    'posts:alice': [{
+      ...observation('101'),
+      text: full,
+      textKind: 'full',
+      excerpt: full.slice(0, 180),
+    }],
+  });
+  assert.equal(result.data['posts:alice'][0].text, full);
+  assert.equal(result.data['posts:alice'][0].textKind, 'full');
+  assert.equal(result.data['posts:alice'][0].excerpt, full.slice(0, 180));
+});
+test('合并旧版摘要与无正文记录时保持可导出状态', () => {
+  const legacy = {...observation('101'), excerpt: '旧版摘要'};
+  const unavailable = {...observation('101'), textKind: 'unavailable'};
+  for (const [existingRow, incomingRow] of [[legacy, unavailable], [unavailable, legacy]]) {
+    const existing = {...baseRecords(), 'posts:alice': [existingRow]};
+    const result = mergeImportedData({'posts:alice': [incomingRow]}, existing);
+    const row = result.data['posts:alice'][0];
+    assert.equal(row.excerpt, '旧版摘要');
+    assert.equal(row.text, '旧版摘要');
+    assert.equal(row.textKind, 'excerpt');
+    assert.doesNotThrow(() => validateBeyondVBackup(
+      JSON.stringify(exportBeyondVBackup(result.data, at)),
+    ));
+  }
+});
+test('合并同位置帖子记录时保留已知作者粉丝数', () => {
+  const existing = {
+    'posts:alice': [{
+      ...observation('101'),
+      followers: 42,
+      followersAt: iso(at),
+    }],
+  };
+  const result = mergeImportedData({
+    'posts:alice': [{
+      ...observation('101'),
+      followers: null,
+    }],
+  }, existing);
+  assert.equal(result.data['posts:alice'][0].followers, 42);
+  assert.equal(result.data['posts:alice'][0].followersAt, iso(at));
+});
+
+test('合并检测报告时兼容旧规则版本与受管制类别', () => {
+  const oldReport = {
+    id: 'link:9101:old', at: iso(at - 2000), path: 'link', rulesVersion: 'bv-post-rules-1',
+    postId: '9101', authorHandle: 'writer', postUrl: 'https://x.com/writer/status/9101',
+    summary: '本次已检查范围内未发现明显风险', scopeLabel: '全文',
+    counts: { high: 0, medium: 0, low: 0, info: 0 }, categories: [],
+    officialStatus: 'none', exposureStatus: 'insufficient', complete: true,
+  };
+  const newReport = {
+    id: 'link:9102:new', at: iso(at - 1000), path: 'link', rulesVersion: 'bv-post-rules-2',
+    postId: '9102', authorHandle: 'writer', postUrl: 'https://x.com/writer/status/9102',
+    summary: '发现 1 项需核对的内容风险', scopeLabel: '全文',
+    counts: { high: 0, medium: 1, low: 0, info: 0 }, categories: ['regulated'],
+    officialStatus: 'none', exposureStatus: 'insufficient', complete: true,
+  };
+  const result = mergeImportedData(
+    { 'checks:alice': [newReport] },
+    { 'checks:alice': [oldReport] },
+  );
+  assert.deepEqual(result.data['checks:alice'].map(item => item.id), ['link:9102:new', 'link:9101:old']);
+  assert.deepEqual(result.data['checks:alice'][0].categories, ['regulated']);
+  assert.equal(result.data['checks:alice'][1].rulesVersion, 'bv-post-rules-1');
+
+  assert.throws(() => mergeImportedData({
+    'checks:alice': [{ ...newReport, categories: ['regulated'], counts: 'bad' }],
+  }), /无效检测报告|格式无效/);
+  assert.throws(() => mergeImportedData({
+    'checks:alice': Array.from({ length: 101 }, (_, index) => ({
+      ...newReport, id: `link:${index}:x`, postId: String(index),
+    })),
+  }), /格式无效/);
+});
+
+test('检测报告随完整备份导出、校验并可恢复', () => {
+  const report = {
+    id: 'link:9102:new', at: iso(at - 1000), path: 'link', rulesVersion: 'bv-post-rules-2',
+    postId: '9102', authorHandle: 'writer', postUrl: 'https://x.com/writer/status/9102',
+    summary: '发现 1 项需核对的内容风险', scopeLabel: '全文',
+    counts: { high: 0, medium: 1, low: 0, info: 0 }, categories: ['regulated'],
+    officialStatus: 'none', exposureStatus: 'insufficient', complete: true,
+  };
+  const backup = exportBeyondVBackup({ ...baseRecords(), 'checks:alice': [report] }, at);
+  const text = JSON.stringify(backup);
+  assert.deepEqual(validateBeyondVBackup(JSON.parse(text)).records['checks:alice'], [report]);
+  const restored = restoreBeyondVBackup(JSON.parse(text), {});
+  assert.deepEqual(restored.data['checks:alice'], [report]);
+});
+
 test('非法顶层、未知键和任一坏记录都会在返回写入前整体拒绝', () => {
   const valid = exportBeyondVBackup(baseRecords(), at);
   const existing = {

@@ -2,6 +2,7 @@ import { domObservation, metricFromLabels, parseCompactNumber } from './parse.ts
 import { badge } from './badge.ts';
 import { profilePhoto } from './followers.ts';
 import { askReader } from './reader-channel.ts';
+import { TWEET_TEXT_LIMIT } from './tweet-content.ts';
 
 export const postSelector = 'article:not([data-testid="twitterArticleReadView"]), [data-testid="tweet"], div[role="article"]';
 const quoteSelector = 'div[role="link"], [data-testid="quoteTweet"], [data-slot="embedded-tweet-frame"]';
@@ -96,11 +97,38 @@ export async function readPost(post: Post, page: string, sampledAt: string) {
   const row = domObservation({username,postId,views,createdAt,verified:false,
     likes:metricFromLabels(labels,'likes'),replies:metricFromLabels(labels,'replies'),
     retweets:metricFromLabels(labels,'reposts')},page,sampledAt);
-  if(counts.parentId) row.parentId=counts.parentId;
+  if(counts.parentId){row.parentId=counts.parentId;row.isReply=true;}
   row.authorId = counts.authorId ?? username.toLowerCase();
   const text=[...article.querySelectorAll('[data-testid=tweetText],[data-slot=tweet-text]')].find(el=>
     el.closest(postSelector)===article && !el.closest('[data-testid=quoteTweet],[data-slot=embedded-tweet-frame]'));
-  if(text) row.excerpt=text.textContent.trim().slice(0,180);
+  if(text) {
+    const raw=text.textContent?.trim() ?? '';
+    if(raw) {
+      row.text=raw.slice(0,TWEET_TEXT_LIMIT);
+      row.textKind='excerpt';
+      row.excerpt=row.text.slice(0,180);
+    }
+    const links=[...text.querySelectorAll<HTMLAnchorElement>('a[href^="http"]')]
+      .map(a=>a.href)
+      .filter(href=>{
+        try {
+          const host=new URL(href).hostname;
+          return host && host!==location.hostname && host!=='x.com' && host!=='twitter.com' &&
+            host!=='www.x.com' && host!=='www.twitter.com';
+        } catch { return false; }
+      });
+    if(links.length) row.links=[...new Set(links)].slice(0,20);
+  }
+  const media=[...article.querySelectorAll('[data-testid=tweetPhoto],video,[data-testid=videoPlayer],img[alt]')]
+    .filter(el=>own(article,el) &&
+      !el.closest('[data-testid=User-Name], a[href="/'+username+'" i]'));
+  if(media.length) {
+    row.hasMedia=true;
+    const alt=[...new Set(media.map(el=>
+      (el.getAttribute('alt') || el.getAttribute('aria-label') || '').trim()
+    ).filter(Boolean))].slice(0,20);
+    if(alt.length) row.mediaAlt=alt;
+  }
   const photo=profilePhoto([...article.querySelectorAll<HTMLAnchorElement>('a[href]:has(img)')].filter(a=>
     own(article,a) && a.origin===location.origin &&
     a.pathname.replace(/\/$/,'').toLowerCase()==='/'+username.toLowerCase()));

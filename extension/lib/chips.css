@@ -1,6 +1,6 @@
 
-.bv-tags {display:flex;gap:5px;align-items:center;flex-wrap:wrap;line-height:1.45;font:600 12px/1.45 system-ui,sans-serif;padding:4px 1px}
-.bv-tags i {font-style:normal;white-space:nowrap;border-radius:12px;padding:2px 7px;background:var(--wash);color:var(--tone);transition:background .18s}
+.bv-tags {display:flex;box-sizing:border-box;width:100%;min-width:0;max-width:100%;gap:4px 5px;align-items:center;flex-wrap:wrap;line-height:1.45;font:600 12px/1.45 system-ui,sans-serif;padding:4px 1px}
+.bv-tags i {flex:0 0 auto;max-width:100%;font-style:normal;white-space:nowrap;border-radius:12px;padding:2px 7px;background:var(--wash);color:var(--tone);transition:background .18s}
 .bv-tags .views,.bv-tags .incoming {--tone:#075dbb;--wash:#dcefff}
 .bv-tags .fans {--tone:#924502;--wash:#ffedcb}
 .bv-tags .outgoing,.bv-tags .tag {--tone:#036756;--wash:#d1f8ed}

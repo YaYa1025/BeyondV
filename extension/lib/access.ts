@@ -1,5 +1,6 @@
 const reservedTopLevel = new Set([
   'home','explore','search','notifications','messages','compose','login','logout','signup','signin','signout',
+  'chat','calls','history',
   'account','accounts','switch_account','settings','i','jobs','premium','verified','monetization','creator','creators',
   'bookmarks','lists','communities','community','grok','spaces','topics','hashtag','intent','share','download',
   'privacy','tos','terms','help','about','contact','contacts','connect_people','who_to_follow','suggested','people',

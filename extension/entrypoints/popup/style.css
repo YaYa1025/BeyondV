@@ -58,6 +58,7 @@ a:hover,.more:enabled:hover { text-decoration:underline }
 [data-tab=people] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8 M22 21v-2a4 4 0 0 0-3-3.87 M16 3.13a4 4 0 0 1 0 7.75'/%3E%3C/svg%3E") }
 [data-tab=rank] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 20V10h6v10 M9 20V4h6v16 M15 20v-7h6v7H3'/%3E%3C/svg%3E") }
 [data-tab=analysis] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='8'/%3E%3Cpath d='M12 4v8l6 4'/%3E%3C/svg%3E") }
+[data-tab=check] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3h12v18H6zM9 8l2 2 4-4M9 14h6M9 17h4'/%3E%3C/svg%3E") }
 [data-tab=compare] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 3a9 9 0 1 0 11 11H10Z M14 2v8h8a9 9 0 0 0-8-8Z'/%3E%3C/svg%3E") }
 [data-tab=settings] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h9m4 0h3M4 17h3m4 0h9M15 5a2 2 0 1 0 0 4 2 2 0 1 0 0-4M9 15a2 2 0 1 0 0 4 2 2 0 1 0 0-4'/%3E%3C/svg%3E") }
 [data-tab=context] { --icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h3'/%3E%3C/svg%3E") }
@@ -90,8 +91,16 @@ button.person:hover { transform:translateY(-2px) }
 .identity small { flex-basis:100%;color:var(--muted);font-size:13px }
 .chip { font-size:11px;display:inline-block;border-radius:15px;background:#ffffff75;padding:3px 7px;white-space:nowrap }
 .identity .chip { position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden }
-.identity .chip.blue { position:static;clip-path:none;display:grid;place-items:center;background:#007aff;color:white;width:16px;height:16px;font-size:0;padding:0 }
-.identity .chip.blue:before { content:"";width:7px;height:3px;transform:translateY(-1px) rotate(-45deg);border:solid white;border-width:0 0 2px 2px }
+.identity .chip.blue {
+  position:relative; display:inline-grid; place-items:center; flex:0 0 17px;
+  width:17px; height:17px; padding:0; font-size:0; line-height:0;
+  background:#1d9bf0; color:white; border-radius:0;
+  clip-path:polygon(50% 0,62% 8%,77% 7%,84% 20%,96% 27%,95% 42%,100% 54%,90% 66%,87% 80%,72% 84%,63% 96%,50% 93%,37% 96%,28% 84%,13% 80%,10% 66%,0 54%,5% 42%,4% 27%,16% 20%,23% 7%,38% 8%);
+}
+.identity .chip.blue::before {
+  content:""; position:absolute; width:9px; height:7px; background:white;
+  clip-path:polygon(0 48%,16% 31%,39% 53%,83% 0,100% 16%,40% 100%);
+}
 .relation { flex:none;min-width:62px;text-align:center;font:bold 12px/25px "Microsoft YaHei",sans-serif;border-radius:18px;background:#ffffffa1;color:#394153 }
 .relation[data-state="未回关"] { background:#1c2030;color:white }
 .relation[data-state="互相关注"] { background:#e6fff5;color:#08583e }
@@ -275,7 +284,7 @@ html.side,.side body {width:100%;height:100%;max-width:none}
 /* 0.1.4 layout pass: every primary action keeps a visible label and an equal hit area. */
 .head > button { width:auto; min-width:88px; height:36px; display:flex; align-items:center; justify-content:center; gap:7px; padding:0 12px; border-radius:18px; font-size:12px; font-weight:600 }
 .head > button svg { flex:none; width:18px; height:18px }
-.dock { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:3px }
+.dock { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:3px }
 .dock button { min-width:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px }
 .head-actions { display:flex; align-items:center; gap:6px; margin-left:auto }
 .head-actions { flex-basis:100%; justify-content:flex-end }
@@ -381,15 +390,14 @@ html.side,.side body {width:100%;height:100%;max-width:none}
 .feedSummary b { display:block;margin-top:2px;font-size:18px;letter-spacing:-.3px }
 .feedUpdated { margin:3px 4px 8px }
 .feedNotice { color:var(--blue) }
-.feedList { display:grid;gap:9px;margin:10px 0 15px }
-.feedCard,.creatorCard { padding:13px;border-radius:17px;background:var(--field);overflow-wrap:anywhere }
+.feedList { display:grid;grid-template-columns:minmax(0,1fr);gap:9px;margin:10px 0 15px }
+.feedCard,.creatorCard { min-width:0;padding:13px;border-radius:17px;background:var(--field);overflow-wrap:anywhere }
 .feedWho { display:flex;align-items:center;gap:9px;min-width:0;color:inherit;text-decoration:none }
 .feedWho:hover { text-decoration:none }
 .feedWho .face { width:42px;height:42px }
 .feedRank { flex:none;width:22px;text-align:center;color:var(--muted);font-size:13px }
 .feedWho .identity b { font-size:14px }
 .feedWho .identity small { font-size:11px }
-.feedWho .identity .chip.blue { position:static;clip-path:none;display:inline-grid;place-items:center;width:auto;height:auto;padding:2px 6px;font-size:10px;background:#1476d4;color:#fff }
 .feedVelocity { flex:none;margin-left:auto;padding:4px 8px;border-radius:12px;background:#d9283d;color:#fff;font-size:11px;font-weight:800;white-space:nowrap }
 .feedText { margin:10px 0 0;font-size:14px;line-height:1.55;white-space:pre-wrap }
 .feedMedia { display:block;margin-top:10px;border-radius:13px;overflow:hidden;background:#0002 }
@@ -635,7 +643,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .followSmall:hover:enabled, .scan:hover:not(:disabled), .actionButton:hover:not(:disabled), .apply:hover { background: #ffda00 !important; }
 .unfollowSmall { background: var(--bp-chip); color: var(--bp-ink); }
 .chip, .identity .chip.white, .identity .chip.ignored { background: var(--bp-chip); color: var(--bp-text); border: 0; }
-.identity .chip.blue, .feedWho .identity .chip.blue { background: var(--bp-ink); color: var(--bp-pebble); }
 .bar { background: var(--bp-chip); }
 .bar i { background: var(--bp-ink); }
 .groups button, .categoryTile, .vertical, .fields input[type=checkbox], .comparison, details,

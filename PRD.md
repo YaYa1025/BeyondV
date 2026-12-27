@@ -1,5 +1,9 @@
 # BeyondV 产品需求文档
 
+**新版需求（2026-12-23）**　[开发顺序与验收](specs/beyondv-0.2/requirements.md#开发顺序) · [0.1.19–0.2.6 产品需求](specs/beyondv-0.2/requirements.md) · [商业化需求文档](specs/beyondv-0.2/commercialization.md) · [Cloudflare 免费方案](specs/beyondv-0.2/commercialization.md#云服务与成本)
+
+下文保留第一阶段的决策记录。新版问答单独编号，功能、收费与交付范围以新版文档中的确认状态为准。
+
 **第一阶段 · 2026-12-17 · 需求已确认；技术可行性验证已完成，按务实路线实现页面只读读取层**
 
 **在 X 上，更早发现正在爆发的帖子。** BeyondV 是一款给 X 内容创作者用的 Chrome 插件。用户正常刷帖时，就能看到哪些帖子正在起量、哪些小账号的表现值得研究，以及自己看到的蓝 V 和无标记账号各获得了多少浏览。

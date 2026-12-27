@@ -1,6 +1,7 @@
 import type { Observation, VerifiedType } from './metrics';
 import type { InteractionEvent } from './interactions';
 import type { MemberBadge } from './relations';
+import { parseTweetContent, TWEET_TEXT_LIMIT, type TweetContent } from './tweet-content.ts';
 
 type Json = Record<string, unknown>;
 
@@ -67,9 +68,13 @@ export interface InteractionPage {
 export type InteractionSource = 'replies' | 'originals' | 'mentions' | 'search';
 
 export interface ObservedTimelineRequest {
+  base?: string;
   queryId: string;
+  operation?: string;
   features?: string;
+  fieldToggles?: string;
   variables?: string;
+  params?: Array<[string, string]>;
 }
 
 export interface ProfileActionResult {
@@ -78,6 +83,42 @@ export interface ProfileActionResult {
   viewerFollows?: boolean | null;
   followsViewer?: boolean | null;
   error?: string;
+}
+
+export type PostReadStatus = 'ok' | 'truncated' | 'not-found' | 'forbidden' | 'unavailable';
+
+export interface XPostRecord {
+  postId: string;
+  author: {
+    id?: string;
+    handle: string;
+    name?: string;
+    avatar?: string;
+    badge?: string;
+  };
+  createdAt?: string;
+  sampledAt?: string;
+  content: TweetContent;
+  views: number | null;
+  likes: number | null;
+  replies: number | null;
+  retweets: number | null;
+  officialNotices: string[];
+  url: string;
+}
+
+export interface PostReadResult {
+  status: PostReadStatus;
+  post?: XPostRecord;
+  error?: string;
+}
+
+export interface HistoryPageResult {
+  items: XPostRecord[];
+  next: string | null;
+  valid: boolean;
+  skipped: number;
+  cutoffReached: boolean;
 }
 
 const idPattern = /^[1-9]\d{0,19}$/;
@@ -112,40 +153,42 @@ function badge(user: Json, legacy: Json, verification: Json | null): VerifiedTyp
 }
 
 export function parseUser(value: unknown): XUser | null {
-  let user = obj(value);
-  if (!user) return null;
-  if (user.__typename === 'UserWithVisibilityResults' && obj(user.user)) user = obj(user.user);
-  if (!user) return null;
-  const legacy = obj(user.legacy) ?? {};
-  const core = obj(user.core) ?? {};
-  const perspectives = obj(user.relationship_perspectives) ?? {};
-  const verification = obj(user.verification);
-  const id = text(user.rest_id) || text(user.id_str) || text(user.id);
-  const handle = text(core.screen_name) || text(legacy.screen_name) || text(user.screen_name);
-  if (!idPattern.test(id) || !handlePattern.test(handle)) return null;
-  const avatarObj = obj(user.avatar);
-  const avatar = text(avatarObj?.image_url) || text(legacy.profile_image_url_https) || text(user.profile_image_url_https);
-  const following = bool(perspectives.following) ?? bool(legacy.following) ?? bool(user.following);
-  const followedBy = bool(perspectives.followed_by) ?? bool(legacy.followed_by) ?? bool(user.followed_by);
-  const interstitial = text(user.profile_interstitial_type) ||
-    text(obj(user.profile_metadata)?.profile_interstitial_type) ||
-    text(legacy.profile_interstitial_type);
-  const restricted = user.restricted === true || user.suspended === true || legacy.restricted === true ||
-    interstitial === 'fake_account' || interstitial === 'timeout';
-  return {
-    id,
-    handle,
-    name: text(core.name) || text(legacy.name) || text(user.name),
-    ...(avatar ? { avatar } : {}),
-    badge: badge(user, legacy, verification),
-    following,
-    followedBy,
-    restricted,
-    ...((integer(obj(user.relationship_counts)?.following) === 0 ||
-      integer(obj(user.relationship_counts)?.friends_count) === 0 ||
-      integer(legacy.friends_count) === 0 ||
-      integer(user.friends_count) === 0) ? {zero: true} : {}),
-  };
+  const root = obj(value);
+  if (!root) return null;
+  for (const user of [root, obj(root.user), obj(root.profile)]) {
+    if (!user) continue;
+    const legacy = obj(user.legacy) ?? {};
+    const core = obj(user.core) ?? {};
+    const perspectives = obj(user.relationship_perspectives) ?? {};
+    const verification = obj(user.verification);
+    const id = text(user.rest_id) || text(user.id_str) || text(user.id);
+    const handle = text(core.screen_name) || text(legacy.screen_name) || text(user.screen_name);
+    if (!idPattern.test(id) || !handlePattern.test(handle)) continue;
+    const avatarObj = obj(user.avatar);
+    const avatar = text(avatarObj?.image_url) || text(legacy.profile_image_url_https) || text(user.profile_image_url_https);
+    const following = bool(perspectives.following) ?? bool(legacy.following) ?? bool(user.following);
+    const followedBy = bool(perspectives.followed_by) ?? bool(legacy.followed_by) ?? bool(user.followed_by);
+    const interstitial = text(user.profile_interstitial_type) ||
+      text(obj(user.profile_metadata)?.profile_interstitial_type) ||
+      text(legacy.profile_interstitial_type);
+    const restricted = user.restricted === true || user.suspended === true || legacy.restricted === true ||
+      interstitial === 'fake_account' || interstitial === 'timeout';
+    return {
+      id,
+      handle,
+      name: text(core.name) || text(legacy.name) || text(user.name),
+      ...(avatar ? { avatar } : {}),
+      badge: badge(user, legacy, verification),
+      following,
+      followedBy,
+      restricted,
+      ...((integer(obj(user.relationship_counts)?.following) === 0 ||
+        integer(obj(user.relationship_counts)?.friends_count) === 0 ||
+        integer(legacy.friends_count) === 0 ||
+        integer(user.friends_count) === 0) ? {zero: true} : {}),
+    };
+  }
+  return null;
 }
 
 function cursorOf(entry: Json): string | null {
@@ -163,24 +206,57 @@ const timelineKeys = [
   'viewer_v2', 'user_results', 'notification_timeline', 'search_by_raw_query', 'search_timeline',
   'user_result_by_screen_name', 'user_result_by_rest_id', 'followers_timeline',
   'following_timeline', 'friends_following_timeline', 'blue_verified_followers_timeline',
+  'profile_user_originals_timeline', 'profile_with_replies_timeline_v2',
+  'profile_highlights_timeline', 'profile_user_reposts_timeline',
+  'favorites_by_time_timeline_v2', '__timeline_urt',
+  'threaded_conversation_with_injections_v2', 'tweet_result_by_rest_id',
 ];
 
-function instructionArrays(value: unknown, out: unknown[][], seen: Set<unknown>, depth = 0) {
+type TimelineScan = {
+  arrays: unknown[][];
+  found: boolean;
+  invalid: boolean;
+};
+
+function scanTimeline(value: unknown, out: TimelineScan, seen: Set<unknown>, depth = 0) {
   if (!value || depth > 8 || typeof value !== 'object') return;
   if (seen.has(value)) return;
   seen.add(value);
   const item = obj(value);
   if (!item) return;
-  if (Array.isArray(item.instructions)) out.push(item.instructions);
+  if ('instructions' in item) {
+    out.found = true;
+    if (!Array.isArray(item.instructions)) {
+      out.invalid = true;
+    } else {
+      out.arrays.push(item.instructions);
+      for (const raw of item.instructions) {
+        const instruction = obj(raw);
+        if (!instruction) {
+          out.invalid = true;
+          continue;
+        }
+        if ('entries' in instruction &&
+            (!Array.isArray(instruction.entries) || instruction.entries.some(entry => !obj(entry)))) {
+          out.invalid = true;
+        }
+        if ('entry' in instruction && !obj(instruction.entry)) out.invalid = true;
+      }
+    }
+  }
   for (const key of timelineKeys) {
     const next = item[key];
-    if (next && typeof next === 'object') instructionArrays(next, out, seen, depth + 1);
+    if (next && typeof next === 'object') scanTimeline(next, out, seen, depth + 1);
   }
 }
 
-function entriesOf(value: unknown): Json[] {
-  const arrays: unknown[][] = [];
-  instructionArrays(value, arrays, new Set());
+function timelineInstructions(value: unknown): TimelineScan {
+  const out: TimelineScan = {arrays: [], found: false, invalid: false};
+  scanTimeline(value, out, new Set());
+  return out;
+}
+
+function entriesFromArrays(arrays: unknown[][]): Json[] {
   const entries: Json[] = [];
   const seen = new Set<string>();
   for (const instructions of arrays) {
@@ -200,6 +276,10 @@ function entriesOf(value: unknown): Json[] {
     }
   }
   return entries;
+}
+
+function entriesOf(value: unknown): Json[] {
+  return entriesFromArrays(timelineInstructions(value).arrays);
 }
 
 function interactionDate(value: unknown): number | undefined {
@@ -354,6 +434,17 @@ function eventsFromTweet(
   const mentioned = mentions
     .map(interactionUser)
     .filter((row): row is NonNullable<typeof row> => !!row && row.id !== selfId && row.handle !== selfHandle);
+  const quotedRaw = obj(legacy.quoted_status_result) ??
+    obj(tweet.quoted_status_result) ??
+    obj(tweet.nested_quoted_tweet_results) ??
+    obj(tweet.quotedRefResult) ??
+    obj(legacy.nested_quoted_tweet_results) ??
+    obj(legacy.quotedRefResult);
+  const hasQuote = !!quotedRaw ||
+    legacy.is_quote_status === true || tweet.is_quote_status === true ||
+    !!text(legacy.quoted_status_id_str) || !!text(tweet.quoted_status_id_str) ||
+    !!text(legacy.quoted_status_id) || !!text(tweet.quoted_status_id);
+  const quoted = unwrapTweet(obj(quotedRaw?.result) ?? quotedRaw);
 
   if (authorIsSelf) {
     if (repostWrapper) {
@@ -372,11 +463,7 @@ function eventsFromTweet(
           ...(mention?.badge ? { badge: mention.badge } : {}),
         });
       }
-      if (legacy.is_quote_status === true || legacy.quoted_status_id_str ||
-        tweet.quoted_status_result || tweet.quotedRefResult) {
-        const quoted = unwrapTweet(obj(obj(tweet.quoted_status_result)?.result) ??
-          obj(obj(tweet.nested_quoted_tweet_results)?.result) ??
-          obj(obj(tweet.quotedRefResult)?.result));
+      if (hasQuote) {
         const quotedAuthor = quoted ? tweetAuthor(quoted) : null;
         if (quotedAuthor && quotedAuthor.id !== selfId && quotedAuthor.handle !== selfHandle) {
           push('quote', 'outbound', quotedAuthor);
@@ -396,11 +483,8 @@ function eventsFromTweet(
       const mention = interactionUser(row);
       return mention && (mention.id === selfId || mention.handle === selfHandle);
     });
-    const isQuoteOfSelf = (legacy.is_quote_status === true || tweet.quoted_status_result) &&
+    const isQuoteOfSelf = hasQuote &&
       (() => {
-        const quoted = unwrapTweet(obj(obj(tweet.quoted_status_result)?.result) ??
-          obj(obj(tweet.nested_quoted_tweet_results)?.result) ??
-          obj(obj(tweet.quotedRefResult)?.result));
         const quotedAuthor = quoted ? tweetAuthor(quoted) : null;
         return !!quotedAuthor && (quotedAuthor.id === selfId || quotedAuthor.handle === selfHandle);
       })();
@@ -422,10 +506,9 @@ export function parseInteractionPage(
   value: unknown,
   self: { id: string; handle: string },
 ): InteractionPage {
-  const arrays: unknown[][] = [];
-  instructionArrays(value, arrays, new Set());
-  const valid = arrays.length > 0;
-  const entries = entriesOf(value);
+  const timeline = timelineInstructions(value);
+  const valid = timeline.found && !timeline.invalid;
+  const entries = entriesFromArrays(timeline.arrays);
   const events: InteractionEvent[] = [];
   const byKey = new Map<string, InteractionEvent>();
   const kindPriority: Record<InteractionEvent['kind'], number> = {
@@ -450,6 +533,30 @@ export function parseInteractionPage(
     if (cursor) next = cursor;
   }
   return { events, next, valid };
+}
+
+export function interactionVariables(
+  source: InteractionSource,
+  fallback: Json,
+  observed: Json | null | undefined,
+  self: { id: string; handle: string },
+): Json {
+  const variables: Json = { ...fallback, ...(observed ?? {}) };
+  delete variables.cursor;
+  if (source === 'replies' || source === 'originals') {
+    if ('userId' in variables) variables.userId = self.id;
+    if ('screenName' in variables) variables.screenName = self.handle;
+    if (!('userId' in variables) && !('screenName' in variables)) variables.userId = self.id;
+  } else if (source === 'mentions') {
+    variables.timeline_type = 'Mentions';
+    variables.count = 20;
+  } else if (source === 'search') {
+    variables.rawQuery = fallback.rawQuery;
+    variables.product = 'Latest';
+    variables.querySource = 'typed_query';
+    variables.count = 20;
+  }
+  return variables;
 }
 
 export function parseRosterPage(value: unknown): PageResult<XUser> {
@@ -520,30 +627,33 @@ export function parseRestUsers(value: unknown): PageResult<XUser> {
 export function parseProfile(value: unknown): ProfileSummary | null {
   const root = obj(value);
   const data = obj(root?.data);
-  const user = obj(obj(data?.user)?.result) ??
-    obj(obj(data?.user_result_by_screen_name)?.result) ??
-    obj(obj(data?.user_result_by_rest_id)?.result) ??
-    obj(obj(obj(data?.user_result_by_screen_name)?.result)?.user) ??
-    obj(obj(obj(data?.user_result_by_rest_id)?.result)?.user);
-  if (!user) return null;
-  const id = text(user.rest_id) || text(user.id_str) || text(user.id);
-  const handle = text(obj(user.core)?.screen_name) || text(obj(user.legacy)?.screen_name) || text(user.screen_name);
-  const rel = obj(user.relationship_counts) ?? {};
-  const legacy = obj(user.legacy) ?? {};
-  const perspectives = obj(user.relationship_perspectives) ?? {};
-  const followers = integer(rel.followers) ?? integer(rel.followers_count) ??
-    integer(legacy.followers_count) ?? integer(user.followers_count);
-  const following = integer(rel.following) ?? integer(rel.friends_count) ??
-    integer(legacy.friends_count) ?? integer(user.friends_count);
-  if (!idPattern.test(id) || !handlePattern.test(handle) || followers === null || following === null) return null;
-  return {
-    id,
-    handle,
-    followers,
-    following,
-    viewerFollows: bool(perspectives.following) ?? bool(legacy.following) ?? bool(user.following),
-    followsViewer: bool(perspectives.followed_by) ?? bool(legacy.followed_by) ?? bool(user.followed_by),
-  };
+  const screenResult = obj(obj(data?.user_result_by_screen_name)?.result);
+  const restResult = obj(obj(data?.user_result_by_rest_id)?.result);
+  for (const result of [obj(obj(data?.user)?.result), obj(data?.user), screenResult, restResult]) {
+    if (!result) continue;
+    for (const user of [result, obj(result.user), obj(result.profile)]) {
+      if (!user) continue;
+      const id = text(user.rest_id) || text(user.id_str) || text(user.id);
+      const handle = text(obj(user.core)?.screen_name) || text(obj(user.legacy)?.screen_name) || text(user.screen_name);
+      const rel = obj(user.relationship_counts) ?? {};
+      const legacy = obj(user.legacy) ?? {};
+      const perspectives = obj(user.relationship_perspectives) ?? {};
+      const followers = integer(rel.followers) ?? integer(rel.followers_count) ??
+        integer(legacy.followers_count) ?? integer(user.followers_count);
+      const following = integer(rel.following) ?? integer(rel.friends_count) ??
+        integer(legacy.friends_count) ?? integer(user.friends_count);
+      if (!idPattern.test(id) || !handlePattern.test(handle) || followers === null || following === null) continue;
+      return {
+        id,
+        handle,
+        followers,
+        following,
+        viewerFollows: bool(perspectives.following) ?? bool(legacy.following) ?? bool(user.following),
+        followsViewer: bool(perspectives.followed_by) ?? bool(legacy.followed_by) ?? bool(user.followed_by),
+      };
+    }
+  }
+  return null;
 }
 
 export function parseAccountSettings(value: unknown): SessionOwner | null {
@@ -555,6 +665,26 @@ export function parseAccountSettings(value: unknown): SessionOwner | null {
   const rawId = text(current.user_id) || text(current.rest_id) || text(current.id_str) || text(current.id);
   if (!handlePattern.test(handle) || (rawId && !idPattern.test(rawId))) return null;
   return rawId ? { handle, id: rawId } : { handle };
+}
+
+export function parseViewerQuery(value: unknown): SessionOwner | null {
+  const data = obj(obj(value)?.data);
+  if (!data) return null;
+  for (const key of ['viewer', 'viewer_v2'] as const) {
+    const branch = obj(data[key]);
+    const result = obj(obj(branch?.user_results)?.result);
+    if (!result) continue;
+    for (const candidate of [result, obj(result.user)]) {
+      if (!candidate) continue;
+      const handle = text(obj(candidate.core)?.screen_name) ||
+        text(candidate.screen_name) || text(obj(candidate.legacy)?.screen_name);
+      const restId = text(candidate.rest_id) || text(candidate.id_str);
+      const numericId = restId || (idPattern.test(text(candidate.id)) ? text(candidate.id) : '');
+      if (!handlePattern.test(handle) || (restId && !idPattern.test(restId))) continue;
+      return numericId ? { handle, id: numericId } : { handle };
+    }
+  }
+  return null;
 }
 
 function initialStateObject(source: string, limit = 2_000_000): Json | null {
@@ -618,6 +748,16 @@ export function parseInitialStateOwner(source: string): SessionOwner | null {
   return { handle };
 }
 
+export function parseInitialDataOwner(value: unknown): SessionOwner | null {
+  const root = obj(value);
+  if (!root) return null;
+  const handle = text(root.viewerScreenName);
+  const id = text(root.viewerId);
+  if (!handlePattern.test(handle)) return null;
+  if (id && !idPattern.test(id)) return null;
+  return id ? { handle, id } : { handle };
+}
+
 export function parseHomeTimeline(value: unknown, source: string, sampledAt: string): Observation[] {
   const seen = new Set<string>();
   const out: Observation[] = [];
@@ -662,6 +802,7 @@ export function parseHomeTimeline(value: unknown, source: string, sampledAt: str
       obj(obj(obj(core?.user_results)?.result)?.user);
     const user = parseUser(userResult);
     if (!user) continue;
+    const tweetContent = parseTweetContent(tweet);
     seen.add(id);
     out.push({
       postId: id,
@@ -678,13 +819,387 @@ export function parseHomeTimeline(value: unknown, source: string, sampledAt: str
       likes: integer(legacy.favorite_count) ?? integer(tweet.favorite_count) ?? integer(counts?.favorite_count),
       replies: integer(legacy.reply_count) ?? integer(tweet.reply_count) ?? integer(counts?.reply_count),
       retweets: integer(legacy.retweet_count) ?? integer(tweet.retweet_count) ?? integer(counts?.retweet_count),
-      excerpt: (text(legacy.full_text) || text(tweet.full_text) || text(details?.full_text)).slice(0, 180),
+      ...tweetContent,
       replyTotal: 0,
       repliesRead: 0,
       duplicateRender: false,
     });
   }
   return out;
+}
+
+function isoDate(value: unknown): string | undefined {
+  const ms = interactionDate(value);
+  return ms ? new Date(ms).toISOString() : undefined;
+}
+
+function unwrapPost(value: unknown): { tweet: Json; wrapper: Json | null } | null {
+  let node = obj(value);
+  if (!node) return null;
+  for (let depth = 0; depth < 3; depth++) {
+    const nested = obj(node.tweet);
+    if (nested && (node.__typename === 'TweetWithVisibilityResults' ||
+        'limitedActionResults' in node || 'limited_action_results' in node)) {
+      return { tweet: nested, wrapper: node };
+    }
+    if (!obj(node.legacy) && nested && (obj(nested.legacy) || text(nested.rest_id))) {
+      node = nested;
+      continue;
+    }
+    break;
+  }
+  return obj(node.legacy) || text(node.rest_id) || text(node.id_str)
+    ? { tweet: node, wrapper: null }
+    : null;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && !!item.trim())
+    .map(item => item.trim());
+}
+
+function joinNoticeFields(value: Json): string {
+  const action = text(value.action) || text(value.limited_action);
+  const reason = text(value.reason) || text(value.code);
+  const message = text(value.message) || text(value.description) || text(value.text);
+  const parts = [action ? `action=${action}` : '', reason ? `reason=${reason}` : '',
+    message ? `message=${message}` : ''].filter(Boolean);
+  return parts.join('; ');
+}
+
+function collectLimitedNotices(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || out.length >= 8 || value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectLimitedNotices(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'string') {
+    const clean = value.trim().slice(0, 240);
+    if (clean && !out.includes(`limited_action: ${clean}`)) out.push(`limited_action: ${clean}`);
+    return;
+  }
+  const box = obj(value);
+  if (!box) return;
+  for (const key of ['limited_actions', 'limitedActions', 'actions']) {
+    const actions = box[key];
+    if (!Array.isArray(actions)) continue;
+    for (const raw of actions) {
+      if (out.length >= 8) return;
+      if (typeof raw === 'string') {
+        const clean = raw.trim().slice(0, 240);
+        if (clean && !out.includes(`limited_action: ${clean}`)) out.push(`limited_action: ${clean}`);
+        continue;
+      }
+      const action = obj(raw);
+      const detail = action ? joinNoticeFields(action) : '';
+      if (detail) {
+        const notice = `limited_action: ${detail}`;
+        if (!out.includes(notice)) out.push(notice);
+      }
+    }
+  }
+  for (const [key, nested] of Object.entries(box)) {
+    if (['limited_actions', 'limitedActions', 'actions'].includes(key)) continue;
+    if (nested && typeof nested === 'object') collectLimitedNotices(nested, out, depth + 1);
+  }
+}
+
+function officialNoticesOf(wrapper: Json | null, tweet: Json, legacy: Json): string[] {
+  const out: string[] = [];
+  const boxes = [wrapper, tweet, legacy].filter((item): item is Json => !!item);
+  if (boxes.some(box => box.possibly_sensitive === true)) {
+    out.push('possibly_sensitive=true');
+  }
+  for (const box of boxes) {
+    for (const key of ['limitedActionResults', 'limited_action_results']) {
+      if (key in box) collectLimitedNotices(box[key], out);
+    }
+    const countries = stringList(box.withheld_in_countries);
+    if (countries.length) out.push(`withheld_in_countries=${countries.join(',')}`);
+    const scope = text(box.withheld_scope);
+    if (scope) out.push(`withheld_scope=${scope}`);
+  }
+  return [...new Set(out)].slice(0, 8);
+}
+
+function postFromTweet(
+  raw: unknown,
+  sampledAt?: string,
+  expectedId?: string,
+): { post?: XPostRecord; mismatch?: boolean } {
+  const unwrapped = unwrapPost(raw);
+  if (!unwrapped) return {};
+  const { tweet, wrapper } = unwrapped;
+  const legacy = obj(tweet.legacy) ?? {};
+  const id = text(tweet.rest_id) || text(tweet.id_str) || text(legacy.id_str);
+  if (!idPattern.test(id)) return {};
+  if (expectedId && id !== expectedId) return { mismatch: true };
+  const core = obj(tweet.core);
+  const rawUser = obj(obj(core?.user_results)?.result) ??
+    obj(obj(tweet.user_results)?.result) ?? obj(tweet.user) ??
+    obj(obj(obj(core?.user_results)?.result)?.user);
+  const user = parseUser(rawUser);
+  if (!user) return {};
+  const createdAt = isoDate(legacy.created_at) ?? isoDate(tweet.created_at) ??
+    isoDate(obj(tweet.details)?.created_at_ms);
+  const counts = obj(tweet.counts);
+  const views = integer(obj(tweet.views)?.count) ?? integer(obj(tweet.view_count)?.count) ??
+    integer(counts?.views) ?? integer(legacy.impression_count);
+  const content = parseTweetContent(tweet);
+  return {
+    post: {
+      postId: id,
+      author: {
+        id: user.id,
+        handle: user.handle.toLowerCase(),
+        ...(user.name ? { name: user.name.slice(0, 100) } : {}),
+        ...(user.avatar ? { avatar: user.avatar.slice(0, 1000) } : {}),
+        ...(user.badge ? { badge: user.badge } : {}),
+      },
+      ...(createdAt ? { createdAt } : {}),
+      ...(sampledAt ? { sampledAt } : {}),
+      content,
+      views,
+      likes: integer(legacy.favorite_count) ?? integer(tweet.favorite_count) ?? integer(counts?.favorite_count),
+      replies: integer(legacy.reply_count) ?? integer(tweet.reply_count) ?? integer(counts?.reply_count),
+      retweets: integer(legacy.retweet_count) ?? integer(tweet.retweet_count) ?? integer(counts?.retweet_count),
+      officialNotices: officialNoticesOf(wrapper, tweet, legacy),
+      url: `https://x.com/${user.handle.toLowerCase()}/status/${id}`,
+    },
+  };
+}
+
+function tombstoneMessage(node: Json): { message: string; forbidden: boolean; notFound: boolean } | null {
+  const tombstone = obj(node.tombstone);
+  if (!tombstone && node.__typename !== 'TweetTombstone' && node.__typename !== 'TweetUnavailable') {
+    return null;
+  }
+  const box = tombstone ?? node;
+  const message = text(obj(box.text)?.text) || text(obj(box.richText)?.text) ||
+    text(box.text) || text(box.message) || text(box.description) || text(box.reason);
+  const hint = `${text(node.__typename)} ${text(node.reason)} ${message}`.toLowerCase();
+  return {
+    message: message.slice(0, 240),
+    forbidden: /protected|not authori[sz]ed|forbidden|permission|blocked|withheld|age[- ]restricted|敏感|权限|受限|保护/.test(hint),
+    notFound: /deleted|not found|does not exist|不存在|已删除/.test(hint),
+  };
+}
+
+function failureFromErrors(value: Json, hasData: boolean): PostReadResult {
+  const messages = Array.isArray(value.errors)
+    ? value.errors.flatMap(item => {
+        const error = obj(item);
+        const code = text(obj(error?.extensions)?.code);
+        const message = text(error?.message);
+        return [code, message].filter(Boolean);
+      }).join(' ').slice(0, 600)
+    : '';
+  const hint = messages.toLowerCase();
+  if (/protected|not authori[sz]ed|forbidden|permission|blocked|withheld|敏感|权限|受限|保护/.test(hint)) {
+    return { status: 'forbidden', error: '无权查看该帖子（可能受保护、受限或当前账号无权限）' };
+  }
+  if (/deleted|not found|does not exist|不存在|已删除/.test(hint)) {
+    return { status: 'not-found', error: '帖子不存在、已删除或账号不可见' };
+  }
+  if (/unavailable|suspended|temporarily|try again|不可用|停用|冻结|暂时/.test(hint)) {
+    return { status: 'unavailable', error: '帖子暂时不可用或无法确认状态，请稍后重试' };
+  }
+  if (hasData) {
+    return { status: 'unavailable', error: 'X 返回的帖子数据无法解析，请稍后重试' };
+  }
+  return { status: 'unavailable', error: '无法读取该帖子，请稍后重试' };
+}
+
+function directEntryTweets(entry: Json): unknown[] {
+  const content = obj(entry.content);
+  if (!content) return [];
+  const out: unknown[] = [];
+  const take = (box: Json | null) => {
+    const result = obj(obj(box?.tweet_results)?.result);
+    if (result) out.push(result);
+  };
+  take(content);
+  take(obj(content.itemContent));
+  if (Array.isArray(content.items)) {
+    for (const raw of content.items) {
+      const item = obj(raw);
+      take(obj(item?.itemContent));
+      take(obj(obj(item?.item)?.itemContent));
+    }
+  }
+  return out;
+}
+
+export function parsePostRead(
+  value: unknown,
+  expectedId: string,
+  sampledAt?: string,
+): PostReadResult {
+  const root = obj(value);
+  if (!root) return { status: 'unavailable', error: 'X 返回了无法识别的帖子数据' };
+  const data = obj(root.data);
+  const candidates: unknown[] = [];
+  if (data) {
+    for (const key of ['tweetResult', 'tweet_result', 'tweet_result_by_rest_id'] as const) {
+      const box = obj(data[key]);
+      if (box) {
+        if (box.result !== undefined) candidates.push(box.result);
+        else candidates.push(box);
+      }
+    }
+    for (const tweet of tweetObjects(entriesOf(value))) {
+      const id = text(tweet.rest_id) || text(tweet.id_str) || text(obj(tweet.legacy)?.id_str);
+      if (id === expectedId) candidates.push(tweet);
+    }
+  }
+  for (const candidate of candidates) {
+    const node = obj(candidate);
+    if (!node) continue;
+    const tombstone = tombstoneMessage(node);
+    if (tombstone) {
+      if (tombstone.forbidden) {
+        return { status: 'forbidden', error: tombstone.message || '无权查看该帖子' };
+      }
+      if (tombstone.notFound) {
+        return { status: 'not-found', error: tombstone.message || '帖子不存在或已删除' };
+      }
+      return { status: 'unavailable', error: tombstone.message || '帖子暂时不可用' };
+    }
+    const parsed = postFromTweet(candidate, sampledAt, expectedId);
+    if (parsed.mismatch) {
+      return { status: 'unavailable', error: 'X 返回的帖子编号与链接不一致，未当作目标帖子' };
+    }
+    if (parsed.post) {
+      const truncatedAtLimit = (parsed.post.content.text?.length ?? 0) >= TWEET_TEXT_LIMIT;
+      return {
+        status: parsed.post.content.textKind === 'excerpt' ? 'truncated' : 'ok',
+        post: parsed.post,
+        ...(parsed.post.content.textKind === 'excerpt'
+          ? {
+              error: truncatedAtLimit
+                ? '正文超过 20,000 字，已截断，仅检查前 20,000 字'
+                : 'X 仅返回了正文摘要或截断片段，仅检查可读部分',
+            }
+          : {}),
+      };
+    }
+  }
+  const fallback = failureFromErrors(root, !!data && (
+    'tweetResult' in data || 'tweet_result' in data || 'tweet_result_by_rest_id' in data ||
+    'threaded_conversation_with_injections_v2' in data
+  ));
+  return fallback;
+}
+
+export function parseHistoryPage(
+  value: unknown,
+  account: string,
+  sinceMs: number,
+  sampledAt: string,
+): HistoryPageResult {
+  const owner = account.toLowerCase();
+  const timeline = timelineInstructions(value);
+  const valid = timeline.found && !timeline.invalid;
+  const entries = entriesFromArrays(timeline.arrays);
+  let next: string | null = null;
+  for (const entry of entries) {
+    const cursor = cursorOf(entry);
+    if (cursor) next = cursor;
+  }
+  if (!valid) return { items: [], next, valid: false, skipped: 0, cutoffReached: false };
+  const items: XPostRecord[] = [];
+  const seen = new Set<string>();
+  let skipped = 0;
+  let sawOlder = false;
+  let olderCount = 0;
+  for (const entry of entries) {
+    if (cursorOf(entry)) continue;
+    for (const raw of directEntryTweets(entry)) {
+      const node = obj(raw);
+      if (!node) { skipped++; continue; }
+      const parsed = postFromTweet(raw, sampledAt);
+      let post = parsed.post;
+      if (post) {
+        if (post.author.handle.toLowerCase() !== owner || post.content.isRepost) {
+          skipped++;
+          continue;
+        }
+        if (seen.has(post.postId)) {
+          skipped++;
+          continue;
+        }
+        seen.add(post.postId);
+        if (post.createdAt) {
+          const at = Date.parse(post.createdAt);
+          if (Number.isFinite(at) && at < sinceMs) {
+            sawOlder = true;
+            olderCount++;
+            continue;
+          }
+        }
+        items.push(post);
+        continue;
+      }
+      const unwrapped = unwrapPost(raw);
+      if (!unwrapped) { skipped++; continue; }
+      const { tweet, wrapper } = unwrapped;
+      const legacy = obj(tweet.legacy) ?? {};
+      const id = text(tweet.rest_id) || text(tweet.id_str) || text(legacy.id_str);
+      if (!idPattern.test(id)) { skipped++; continue; }
+      const core = obj(tweet.core);
+      const rawUser = obj(obj(core?.user_results)?.result) ?? obj(obj(tweet.user_results)?.result) ?? obj(tweet.user);
+      const handle = text(obj(rawUser?.core)?.screen_name) || text(obj(rawUser?.legacy)?.screen_name) ||
+        text(rawUser?.screen_name);
+      if (handle && handle.toLowerCase() !== owner) {
+        skipped++;
+        continue;
+      }
+      const content = parseTweetContent(tweet);
+      if (content.isRepost) {
+        skipped++;
+        continue;
+      }
+      if (seen.has(id)) {
+        skipped++;
+        continue;
+      }
+      const createdAt = isoDate(legacy.created_at) ?? isoDate(tweet.created_at) ??
+        isoDate(obj(tweet.details)?.created_at_ms);
+      seen.add(id);
+      if (createdAt) {
+        const at = Date.parse(createdAt);
+        if (Number.isFinite(at) && at < sinceMs) {
+          sawOlder = true;
+          olderCount++;
+          continue;
+        }
+      }
+      const counts = obj(tweet.counts);
+      items.push({
+        postId: id,
+        author: { handle: owner },
+        ...(createdAt ? { createdAt } : {}),
+        sampledAt,
+        content,
+        views: integer(obj(tweet.views)?.count) ?? integer(obj(tweet.view_count)?.count) ??
+          integer(counts?.views) ?? integer(legacy.impression_count),
+        likes: integer(legacy.favorite_count) ?? integer(tweet.favorite_count) ?? integer(counts?.favorite_count),
+        replies: integer(legacy.reply_count) ?? integer(tweet.reply_count) ?? integer(counts?.reply_count),
+        retweets: integer(legacy.retweet_count) ?? integer(tweet.retweet_count) ?? integer(counts?.retweet_count),
+        officialNotices: officialNoticesOf(wrapper, tweet, legacy),
+        url: `https://x.com/${owner}/status/${id}`,
+      });
+    }
+  }
+  const hasMore = !!next && next !== '0';
+  return {
+    items,
+    next,
+    valid,
+    skipped,
+    cutoffReached: sawOlder && items.length === 0 && (olderCount > 1 || !hasMore),
+  };
 }
 
 export function latestEntryUrl(value: unknown): string | null {
@@ -701,15 +1216,67 @@ export function userListKey(side: 'followers' | 'following'): 'Followers' | 'Fol
 }
 
 export const queryIds = {
+  viewerQuery: 'sUuqkmiut_Gy0VhiipdyZw',
+  viewerQueryFallback: 'sUuqkmiut_Gy0VhiipdyZw',
   followers: 'RE3xM4v1QcKYtlhEEcEuig',
   blueFollowers: '7lX_7P3z4p559FWOIeCwmg',
   following: '28TzLNUpOoduwH1w8n3vlw',
-  userByScreenName: 'AMIBMjtxEEATh4z8V9GtRg',
-  userByScreenNameFallback: '32pL5BWe9WKeSK1MoPvFQQ',
+  userByScreenName: 'gFItwaarqCVk6mXBeVywRA',
+  userByScreenNameFallback: 'AMIBMjtxEEATh4z8V9GtRg',
+  userByScreenNameLegacy: '32pL5BWe9WKeSK1MoPvFQQ',
   userReplies: 'h-KouIis2bIeU7N4KW99sw',
-  userOriginals: 'keNl-IeO-93-eEGwf92lug',
+  userOriginals: 'H4TPef4e8djoxcbc3j9F8g',
+  userOriginalsFallback: 'keNl-IeO-93-eEGwf92lug',
+  tweetResultByRestId: 'HJ9lpOL-ZlOk5CkCw0JW6Q',
+  tweetDetail: '_8aYOgEDz35BrBcBal1-_w',
   notifications: 'zKYZSMsrh_LCHnDFT0R8zw',
   search: 'sWZ1gDRWJeyq091NSuyu8A',
+} as const;
+
+export const tweetResultFeatures = {
+  creator_subscriptions_tweet_preview_api_enabled: true,
+  premium_content_api_read_enabled: false,
+  communities_web_enable_tweet_community_results_fetch: true,
+  c9s_tweet_anatomy_moderator_badge_enabled: true,
+  responsive_web_grok_analyze_button_fetch_trends_enabled: false,
+  responsive_web_grok_analyze_post_followups_enabled: true,
+  responsive_web_jetfuel_frame: false,
+  responsive_web_grok_share_attachment_enabled: true,
+  responsive_web_grok_annotations_enabled: true,
+  articles_preview_enabled: true,
+  responsive_web_edit_tweet_api_enabled: true,
+  graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+  view_counts_everywhere_api_enabled: true,
+  longform_notetweets_consumption_enabled: true,
+  responsive_web_twitter_article_tweet_consumption_enabled: true,
+  tweet_awards_web_tipping_enabled: false,
+  responsive_web_grok_show_grok_translated_post: false,
+  responsive_web_grok_analysis_button_from_backend: true,
+  creator_subscriptions_quote_tweet_preview_enabled: false,
+  freedom_of_speech_not_reach_fetch_enabled: true,
+  standardized_nudges_misinfo: true,
+  tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+  longform_notetweets_rich_text_read_enabled: true,
+  longform_notetweets_inline_media_enabled: true,
+  profile_label_improvements_pcf_label_in_post_enabled: true,
+  responsive_web_profile_redirect_enabled: true,
+  rweb_tipjar_consumption_enabled: true,
+  verified_phone_label_enabled: false,
+  responsive_web_grok_image_annotation_enabled: true,
+  responsive_web_grok_imagine_annotation_enabled: true,
+  responsive_web_grok_community_note_auto_translation_is_enabled: true,
+  responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+  responsive_web_graphql_timeline_navigation_enabled: true,
+  responsive_web_enhance_cards_enabled: false,
+} as const;
+
+export const tweetResultFieldToggles = {
+  withArticleRichContentState: true,
+  withArticlePlainText: true,
+  withGrokAnalyze: false,
+  withDisallowedReplyControls: false,
+  withPayments: false,
+  withAuxiliaryUserLabels: true,
 } as const;
 
 export const userByScreenNameFeatures = {

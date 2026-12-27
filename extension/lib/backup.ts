@@ -14,6 +14,12 @@ import {
   type MetaMap,
   type RelationMeta,
 } from './records.ts';
+import { mergeTweetText, TWEET_TEXT_LIMIT } from './tweet-content.ts';
+import {
+  mergeCompactCheckReports,
+  validCompactCheckReport,
+  type CompactCheckReport,
+} from './post-check.ts';
 
 export const BEYONDV_BACKUP_SCHEMA = 'beyondv-backup' as const;
 export const BEYONDV_BACKUP_VERSION = 1 as const;
@@ -30,6 +36,7 @@ export const BACKUP_ACCOUNT_PREFIXES = [
   'total',
   'posts',
   'trends',
+  'checks',
 ] as const;
 
 type AccountPrefix = typeof BACKUP_ACCOUNT_PREFIXES[number];
@@ -93,6 +100,7 @@ const handlePattern = /^[a-z0-9_]{1,15}$/;
 const accountPattern = /^(?:[a-z0-9_]{1,15}|[1-9]\d{0,19})$/;
 const badges = new Set(['blue', 'none', 'unknown', 'other']);
 const verifiedTypes = new Set(['blue', 'business', 'government', 'none', 'unknown']);
+const tweetTextKinds = new Set(['full', 'excerpt', 'unavailable']);
 const timelineKinds = new Set([
   'newFollowers',
   'lostFollowers',
@@ -421,6 +429,54 @@ function sanitizeObservation(raw: unknown, label: string): JsonObject {
     }
     row[field] = raw[field];
   }
+  if (raw.text !== undefined || raw.textKind !== undefined) {
+    if (typeof raw.textKind !== 'string' || !tweetTextKinds.has(raw.textKind)) {
+      throw new Error(`${label}帖子全文状态无效`);
+    }
+    if (raw.textKind === 'unavailable') {
+      if (raw.text !== undefined || raw.excerpt !== undefined) {
+        throw new Error(`${label}帖子全文状态无效`);
+      }
+    } else if (typeof raw.text !== 'string' || raw.text.length < 1 || raw.text.length > TWEET_TEXT_LIMIT) {
+      throw new Error(`${label}帖子全文无效`);
+    }
+    row.textKind = raw.textKind;
+    if (raw.text !== undefined) row.text = raw.text;
+  }
+  if (raw.language !== undefined) {
+    if (typeof raw.language !== 'string' || raw.language.length > 32 ||
+        !/^[A-Za-z0-9_-]+$/.test(raw.language)) {
+      throw new Error(`${label}帖子语言无效`);
+    }
+    row.language = raw.language;
+  }
+  if (raw.links !== undefined) {
+    if (!Array.isArray(raw.links) || raw.links.length > 20 ||
+        !raw.links.every(link =>
+          typeof link === 'string' && link.length <= 2048 && /^https?:\/\//i.test(link))) {
+      throw new Error(`${label}帖子链接无效`);
+    }
+    row.links = [...raw.links] as string[];
+  }
+  if (raw.mediaAlt !== undefined) {
+    if (!Array.isArray(raw.mediaAlt) || raw.mediaAlt.length > 20 ||
+        !raw.mediaAlt.every(alt =>
+          typeof alt === 'string' && alt.length > 0 && alt.length <= 1000)) {
+      throw new Error(`${label}帖子媒体说明无效`);
+    }
+    row.mediaAlt = [...raw.mediaAlt] as string[];
+  }
+  for (const field of ['hasMedia', 'isReply', 'isQuote', 'isRepost'] as const) {
+    if (raw[field] === undefined) continue;
+    if (typeof raw[field] !== 'boolean') throw new Error(`${label}帖子标记无效`);
+    row[field] = raw[field];
+  }
+  if (raw.quoteId !== undefined) {
+    if (typeof raw.quoteId !== 'string' || !/^\d{1,20}$/.test(raw.quoteId)) {
+      throw new Error(`${label}引用帖子编号无效`);
+    }
+    row.quoteId = raw.quoteId;
+  }
   for (const field of ['updatedAt', 'followersAt'] as const) {
     if (raw[field] === undefined) continue;
     if (!validTimestampString(raw[field])) throw new Error(`${label}帖子更新时间无效`);
@@ -587,6 +643,13 @@ function validateSettings(raw: unknown, label: string): JsonObject {
   return preferences(raw) as unknown as JsonObject;
 }
 
+function validateChecks(raw: unknown, label: string): CompactCheckReport[] {
+  if (!Array.isArray(raw) || raw.length > 100) throw new Error(`${label}格式无效`);
+  const reports = raw.map(item => validCompactCheckReport(item));
+  if (reports.some(item => !item)) throw new Error(`${label}包含无效检测报告`);
+  return reports as CompactCheckReport[];
+}
+
 function validateManagedRecord(key: string, raw: unknown): unknown {
   const info = keyInfo(key);
   if (!info) throw new Error(`备份包含未知或不允许的存储键：${key}`);
@@ -605,6 +668,7 @@ function validateManagedRecord(key: string, raw: unknown): unknown {
     case 'total': return validateTotal(raw, label);
     case 'posts': return validateObservations(raw, label);
     case 'trends': return validateTrends(raw, label);
+    case 'checks': return validateChecks(raw, label);
   }
 }
 
@@ -806,6 +870,21 @@ function observationKey(row: JsonObject) {
   return [row.postId, row.authorId, row.sampledAt, row.source].join('\u0000');
 }
 
+function observationText(row: JsonObject): {
+  excerpt?: string;
+  text?: string;
+  textKind?: 'full' | 'excerpt' | 'unavailable';
+} {
+  const textKind = row.textKind === 'full' || row.textKind === 'excerpt' || row.textKind === 'unavailable'
+    ? row.textKind
+    : undefined;
+  return {
+    ...(typeof row.excerpt === 'string' ? { excerpt: row.excerpt } : {}),
+    ...(typeof row.text === 'string' ? { text: row.text } : {}),
+    ...(textKind ? { textKind } : {}),
+  };
+}
+
 function mergeObservations(incoming: JsonObject[], existing: unknown): JsonObject[] {
   let prior: JsonObject[] = [];
   try {
@@ -814,7 +893,36 @@ function mergeObservations(incoming: JsonObject[], existing: unknown): JsonObjec
     prior = [];
   }
   const rows = new Map<string, JsonObject>();
-  for (const row of [...prior, ...incoming]) rows.set(observationKey(row), row);
+  for (const row of [...prior, ...incoming]) {
+    const key = observationKey(row);
+    const previous = rows.get(key);
+    if (!previous) {
+      rows.set(key, row);
+      continue;
+    }
+    const next = { ...previous, ...row };
+    if (previous.followers !== null && row.followers === null) {
+      next.followers = previous.followers;
+      if (previous.followersAt !== undefined) next.followersAt = previous.followersAt;
+      else delete next.followersAt;
+    }
+    const text = mergeTweetText(observationText(previous), observationText(row));
+    delete next.excerpt;
+    delete next.text;
+    delete next.textKind;
+    if (text.excerpt !== undefined) next.excerpt = text.excerpt;
+    if (text.text !== undefined) next.text = text.text;
+    if (text.textKind !== undefined) next.textKind = text.textKind;
+    if (next.language === undefined && previous.language !== undefined) next.language = previous.language;
+    if (next.links === undefined && previous.links !== undefined) next.links = previous.links;
+    if (next.mediaAlt === undefined && previous.mediaAlt !== undefined) next.mediaAlt = previous.mediaAlt;
+    if (next.hasMedia === undefined && previous.hasMedia !== undefined) next.hasMedia = previous.hasMedia;
+    if (next.quoteId === undefined && previous.quoteId !== undefined) next.quoteId = previous.quoteId;
+    if (next.isReply === undefined && previous.isReply !== undefined) next.isReply = previous.isReply;
+    if (next.isQuote === undefined && previous.isQuote !== undefined) next.isQuote = previous.isQuote;
+    if (next.isRepost === undefined && previous.isRepost !== undefined) next.isRepost = previous.isRepost;
+    rows.set(key, next);
+  }
   return [...rows.values()].sort((first, second) =>
     String(first.sampledAt).localeCompare(String(second.sampledAt)));
 }
@@ -894,6 +1002,17 @@ function mergeRecord(key: string, incoming: unknown, rawExisting: unknown): unkn
       }
       case 'posts':
         return mergeObservations(incoming as JsonObject[], rawExisting);
+      case 'checks': {
+        if (rawExisting === undefined) return incoming;
+        try {
+          return mergeCompactCheckReports(
+            incoming as CompactCheckReport[],
+            validateChecks(rawExisting, '已有检测报告'),
+          );
+        } catch {
+          return incoming;
+        }
+      }
     }
   } catch {
     return incoming;

@@ -1,8 +1,15 @@
 import { retention } from './preferences.ts';
 import { mergePeople, type Person } from './followers.ts';
 import type { Observation } from './metrics';
+import { mergeTweetText } from './tweet-content.ts';
 import { timelineFrom, timelineScanFrom } from './analytics.ts';
 import { INTERACTION_DAYS, mergeInteractionEvents, type InteractionEvent } from './interactions.ts';
+import {
+  mergeCompactCheckReports,
+  pruneCompactCheckReports,
+  validCompactCheckReport,
+  type CompactCheckReport,
+} from './post-check.ts';
 
 import {
   listLimit,validSnapshot,historyFrom,compactSnapshot,summaryFromSnapshot,summariesFrom,classifyRelations,
@@ -22,6 +29,7 @@ type BaseCommand = ({type:'partial';account:string} & Lists) |
   {type:'meta';account:string;id?:string;handle:string;patch:MetaPatch} |
   {type:'people';account:string;items:Person[];initial?:boolean} |
   {type:'read';account:string;handles:string[]} | Batch |
+  {type:'checkReport';account:string;report:CompactCheckReport} |
   { type:'pause'; paused:boolean } | { type:'clear'; account:string };
 type Command = BaseCommand & {guard?:Guard};
 export type MetaPatch={white?:boolean;ignored?:boolean;note?:string};
@@ -101,6 +109,86 @@ function syncMetaHandles(map:MetaMap,rows:Array<{id?:string;handle:string}>){
 function reach(o:Observation) {
   return o.reach ?? {[o.source]:o.deep?3:o.seenAt?2:1};
 }
+function sameObservationAuthor(prev: Observation, next: Observation) {
+  if (prev.authorId === next.authorId) return true;
+  if (prev.username.toLowerCase() !== next.username.toLowerCase()) return false;
+  const prevFallback = prev.authorId === prev.username.toLowerCase();
+  const nextFallback = next.authorId === next.username.toLowerCase();
+  return prevFallback || nextFallback;
+}
+function textRank(kind?: Observation['textKind']) {
+  return kind === 'full' ? 2 : kind === 'excerpt' ? 1 : 0;
+}
+function upgradeTweetContent(target: Observation, incoming: Observation) {
+  let changed = false;
+  const candidate = mergeTweetText(undefined, incoming);
+  if (candidate.text && textRank(candidate.textKind) > textRank(target.textKind)) {
+    target.text = candidate.text;
+    target.textKind = candidate.textKind;
+    if (candidate.excerpt) target.excerpt = candidate.excerpt;
+    changed = true;
+  } else if (!target.excerpt && candidate.excerpt && target.textKind !== 'unavailable') {
+    target.excerpt = candidate.excerpt;
+    changed = true;
+  }
+  if (!target.language && incoming.language) {
+    target.language = incoming.language;
+    changed = true;
+  }
+  if (!target.links?.length && incoming.links?.length) {
+    target.links = [...incoming.links];
+    changed = true;
+  }
+  if (!target.mediaAlt?.length && incoming.mediaAlt?.length) {
+    target.mediaAlt = [...incoming.mediaAlt];
+    changed = true;
+  }
+  if (target.hasMedia === undefined && incoming.hasMedia !== undefined) {
+    target.hasMedia = incoming.hasMedia;
+    changed = true;
+  }
+  if (!target.quoteId && incoming.quoteId) {
+    target.quoteId = incoming.quoteId;
+    changed = true;
+  }
+  if (!target.parentId && incoming.parentId) {
+    target.parentId = incoming.parentId;
+    changed = true;
+  }
+  for (const field of ['isReply', 'isQuote', 'isRepost'] as const) {
+    if (target[field] === undefined && incoming[field] !== undefined) {
+      target[field] = incoming[field];
+      changed = true;
+    }
+  }
+  if (target.followers === null && incoming.followers !== null) {
+    target.followers = incoming.followers;
+    if (incoming.followersAt) target.followersAt = incoming.followersAt;
+    else if (incoming.sampledAt) target.followersAt = incoming.sampledAt;
+    changed = true;
+  }
+  return changed;
+}
+function carryTweetContent(prev: Observation | undefined, next: Observation) {
+  if (!prev) return;
+  const text = mergeTweetText(prev, next);
+  delete next.excerpt;
+  delete next.text;
+  delete next.textKind;
+  if (text.excerpt) next.excerpt = text.excerpt;
+  else if (text.text && prev.excerpt) next.excerpt = prev.excerpt;
+  if (text.text) next.text = text.text;
+  if (text.textKind) next.textKind = text.textKind;
+  if (!next.language && prev.language) next.language = prev.language;
+  if (!next.links?.length && prev.links?.length) next.links = [...prev.links];
+  if (!next.mediaAlt?.length && prev.mediaAlt?.length) next.mediaAlt = [...prev.mediaAlt];
+  if (next.hasMedia === undefined && prev.hasMedia !== undefined) next.hasMedia = prev.hasMedia;
+  if (!next.quoteId && prev.quoteId) next.quoteId = prev.quoteId;
+  if (!next.parentId && prev.parentId) next.parentId = prev.parentId;
+  if (next.isReply === undefined && prev.isReply !== undefined) next.isReply = prev.isReply;
+  if (next.isQuote === undefined && prev.isQuote !== undefined) next.isQuote = prev.isQuote;
+  if (next.isRepost === undefined && prev.isRepost !== undefined) next.isRepost = prev.isRepost;
+}
 export function today(list: Observation[], now = Date.now(), depth:Depth='visible',source='') {
   const start = new Date(now).setHours(0, 0, 0, 0);
   const minimum={loaded:1,visible:2,deep:3}[depth];
@@ -128,7 +216,7 @@ export function createWriter(storage: StorageArea, clock = Date.now) {
     if(command.type==='clearAll'){
       const data=await storage.get(null);
       if(data.paused!==true) throw Error('请先暂停采集');
-      for(const key of Object.keys(data)) if(key==='observations'||/^(posts|people|total|relations|partial|trends|history|mutual|meta|timeline|interactions):/.test(key)) await storage.remove(key);
+      for(const key of Object.keys(data)) if(key==='observations'||/^(posts|people|total|relations|partial|trends|history|mutual|meta|timeline|interactions|checks):/.test(key)) await storage.remove(key);
       return true;
     }
     if(command.type==='prune'){
@@ -160,6 +248,12 @@ export function createWriter(storage: StorageArea, clock = Date.now) {
           const kept=historyFrom(list,days,now);
           if(!kept.length) await storage.remove(key);
           else if(!Array.isArray(list)||kept.length!==list.length) await storage.set({[key]:kept});
+          continue;
+        }
+        if(key.startsWith('checks:')){
+          const kept=pruneCompactCheckReports(list,now);
+          if(!kept.length) await storage.remove(key);
+          else if(JSON.stringify(kept)!==JSON.stringify(list)) await storage.set({[key]:kept});
           continue;
         }
         if(key.startsWith('total:')||key.startsWith('trends:')){
@@ -203,6 +297,18 @@ export function createWriter(storage: StorageArea, clock = Date.now) {
     const meta='meta:'+account;
     const timeline='timeline:'+account;
     const interactions='interactions:'+account;
+    const checks='checks:'+account;
+    if(command.type==='checkReport'){
+      const state=await storage.get(['paused',checks]);
+      if(state.paused || !await allowed(command)) return false;
+      const incoming=validCompactCheckReport(command.report);
+      if(!incoming) throw Error('检测报告无效');
+      const existing=pruneCompactCheckReports(state[checks],clock());
+      const merged=mergeCompactCheckReports([incoming],existing);
+      if(!merged.length) await storage.remove(checks);
+      else await storage.set({[checks]:merged});
+      return true;
+    }
     if(command.type==='partial'){
       const state=await storage.get(['paused',meta]);
       if(state.paused || !await allowed(command)) return false;
@@ -512,6 +618,7 @@ export function createWriter(storage: StorageArea, clock = Date.now) {
       await storage.remove(meta);
       await storage.remove(timeline);
       await storage.remove(interactions);
+      await storage.remove(checks);
       await storage.remove('trends:'+account);
       await storage.remove(total);
       await storage.remove(key);
@@ -524,21 +631,56 @@ export function createWriter(storage: StorageArea, clock = Date.now) {
     const saved = (state[key] ?? []) as Observation[];
     const list = saved.filter(o => Date.parse(o.sampledAt) >= now - (retention(state.settings)) * DAY);
     const latest = new Map(today(list, now,'loaded').map(o => [o.postId, o]));
+    const latestAny = new Map<string, Observation>();
+    for (const o of list) {
+      const prior = latestAny.get(o.postId);
+      if (!prior || (prior.updatedAt ?? prior.sampledAt) <= (o.updatedAt ?? o.sampledAt)) {
+        latestAny.set(o.postId, o);
+      }
+    }
     const counts = new Map<string,Observation>();
     for (const o of latest.values()) if (o.followers !== null) counts.set(o.authorId,o);
     let changed = list.length !== saved.length;
     for (const o of items) {
       const prev = latest.get(o.postId);
-      if (prev && (prev.updatedAt ?? prev.sampledAt) > o.sampledAt) continue;
-      const author = counts.get(o.authorId);
-      if(!o.excerpt && prev?.authorId===o.authorId && prev.excerpt) o.excerpt=prev.excerpt;
-      if (!o.parentId && prev?.parentId) o.parentId=prev.parentId;
-      if (!o.avatar && prev?.authorId===o.authorId && prev.avatar) o.avatar=prev.avatar;
+      if (prev && (prev.updatedAt ?? prev.sampledAt) > o.sampledAt) {
+        if (sameObservationAuthor(prev, o)) {
+          if (prev.authorId === prev.username.toLowerCase() &&
+              o.authorId !== o.username.toLowerCase() &&
+              o.authorId !== prev.authorId) {
+            prev.authorId = o.authorId;
+            changed = true;
+          }
+          if (upgradeTweetContent(prev, o)) changed = true;
+        }
+        continue;
+      }
+      const prior = prev ?? latestAny.get(o.postId);
+      const sameAuthor = !!prior && sameObservationAuthor(prior, o);
+      if (sameAuthor) {
+        if (prior.authorId !== o.authorId &&
+            o.authorId === o.username.toLowerCase() &&
+            prior.authorId !== prior.username.toLowerCase()) {
+          o.authorId = prior.authorId;
+        }
+        carryTweetContent(prior, o);
+      }
+      else if (!o.parentId && prior?.parentId) o.parentId = prior.parentId;
+      if (!o.avatar && prior?.authorId===o.authorId && prior.avatar) o.avatar=prior.avatar;
       // Keep the author count from this response. Only fall back to the last
       // known count when this response did not include one.
-      o.followers = o.followers ?? author?.followers ?? null;
-      if (o.followers !== null && (author?.followersAt || sampledAt)) o.followersAt = sampledAt;
-      else if (author?.followersAt) o.followersAt = author.followersAt;
+      const author = counts.get(o.authorId);
+      if (o.followers !== null) {
+        o.followersAt = sampledAt;
+      } else if (sameAuthor && prior.followers !== null) {
+        o.followers = prior.followers;
+        if (prior.followersAt) o.followersAt = prior.followersAt;
+      } else if (author && author.followers !== null) {
+        o.followers = author.followers;
+        if (author.followersAt) o.followersAt = author.followersAt;
+      } else {
+        o.followers = null;
+      }
       if (o.followers !== null) counts.set(o.authorId, o);
       o.reach=reach(o);
       if (prev && prev.views === o.views) {
@@ -546,11 +688,29 @@ export function createWriter(storage: StorageArea, clock = Date.now) {
         const level=o.reach[o.source]!;
         const promoted=(levels[o.source]??0)<level;
         o.reach={...levels,[o.source]:Math.max(level,levels[o.source]??0)};
+        const contentChanged =
+          prev.excerpt !== o.excerpt ||
+          prev.text !== o.text ||
+          prev.textKind !== o.textKind ||
+          prev.language !== o.language ||
+          prev.hasMedia !== o.hasMedia ||
+          prev.quoteId !== o.quoteId ||
+          prev.isReply !== o.isReply ||
+          prev.isQuote !== o.isQuote ||
+          prev.isRepost !== o.isRepost ||
+          prev.followers !== o.followers ||
+          prev.followersAt !== o.followersAt ||
+          JSON.stringify(prev.links ?? []) !== JSON.stringify(o.links ?? []) ||
+          JSON.stringify(prev.mediaAlt ?? []) !== JSON.stringify(o.mediaAlt ?? []);
         if (!promoted && prev.source === o.source && prev.parentId===o.parentId && prev.likes === o.likes && prev.replies === o.replies && prev.retweets === o.retweets &&
-            prev.verifiedType === o.verifiedType && prev.username === o.username && prev.authorId === o.authorId && prev.avatar === o.avatar && prev.excerpt===o.excerpt) continue;
+            prev.verifiedType === o.verifiedType && prev.username === o.username && prev.authorId === o.authorId && prev.avatar === o.avatar && !contentChanged) continue;
         if (!o.avatar) delete prev.avatar;
         // 互动变化不能重置上一次浏览量变化的时间。
         Object.assign(prev, o, { sampledAt: prev.sampledAt, seenAt: prev.seenAt??o.seenAt, updatedAt: o.sampledAt });
+        if (prev.textKind === 'unavailable') {
+          delete prev.text;
+          delete prev.excerpt;
+        }
       } else {
         list.push(o);
         latest.set(o.postId,o);

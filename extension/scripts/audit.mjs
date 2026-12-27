@@ -7,6 +7,7 @@ const files = [
   'entrypoints/popup/locale.ts',
   'entrypoints/popup/index.html',
   'lib/access.ts',
+  'lib/browser-support.ts',
   'lib/records.ts',
   'lib/relations.ts',
   'lib/analytics.ts',
@@ -21,7 +22,12 @@ const files = [
   'lib/metrics.ts',
   'lib/preferences.ts',
   'lib/overlay.ts',
+  'lib/detail-layout.ts',
   'lib/parse.ts',
+  'lib/tweet-content.ts',
+  'lib/post-check.ts',
+  'lib/x-request-budget.ts',
+  'lib/x-graphql-request.ts',
   'lib/x-api.ts',
   'wxt.config.ts',
   '.output/chrome-mv3/manifest.json',
@@ -58,7 +64,7 @@ for (const file of files) {
   // These capabilities have a narrow, documented use in the local build.
   for(const [pattern,allowed] of [
     [/\.tabs\.(?:create|remove|update|reload)\b/,[]],
-    [/\.storage\.session\b|\.runtime\.sendMessage\b/,['entrypoints/background.ts','entrypoints/popup/main.ts','entrypoints/x-bridge.content.ts']],
+    [/\.storage\.session\b|\.runtime\.sendMessage\b/,['lib/browser-support.ts','entrypoints/background.ts','entrypoints/popup/main.ts','entrypoints/x-bridge.content.ts']],
     [/\bfollowOne\b|\.click\s*\(/,[]],
   ]) if(pattern.test(text)&&!allowed.includes(file)){ failures++; console.error(file,pattern); }
   const lines = text.split(/\r?\n/);

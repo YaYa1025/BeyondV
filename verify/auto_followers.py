@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
         'followonly':'55','takeover':'66','midswitch':'67',
         'pauseback':'70','tabback':'71','switchback':'72','credback':'73',
         'winback':'74',
-        'bad':'80','stayaction':'81','rollback':'99',
+        'bad':'80','stayaction':'81','leave':'82','rollback':'99',
     }
     relationship_state={}
     action_modes={
@@ -205,12 +205,12 @@ with tempfile.TemporaryDirectory() as profile, sync_playwright() as p:
             if not unfollow_round:
                 return [
                     stay,
-                    api_user(1,'leave',blue=False,following=True,followed_by=True),
+                    api_user(82,'leave',blue=False,following=True,followed_by=True),
                 ]
             return [stay]
         return [
             stay,
-            api_user(1,'leave',blue=False,following=True,followed_by=unfollow_round==0),
+            api_user(82,'leave',blue=False,following=True,followed_by=unfollow_round==0),
         ]
     def rest_spec(kind,account,cursor):
         if account.startswith('interact'):
@@ -945,6 +945,17 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
         # Progress can replace the entire panel between locating a button and dispatch.
         b.locator(selector).first.wait_for(state='attached')
         b.evaluate('selector=>document.querySelector(selector).click()',selector)
+    def open_people():
+        app=b.locator('#app')
+        if 'at-home' in (app.get_attribute('class') or '').split():
+            entry=b.locator('.bv-latest [data-category=followers]')
+            entry.wait_for(state='visible',timeout=6000)
+            entry.click()
+        else:
+            people=b.locator('[data-tab=people]')
+            people.wait_for(state='visible',timeout=6000)
+            people.click()
+        expect(b.locator('[data-filter=all]')).to_be_visible(timeout=6000)
     def scan():
         expect(b.locator('#scanLists')).to_be_enabled(timeout=18000)
         click('#scanLists')
@@ -960,6 +971,8 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
             x.wait_for_timeout(900)
             seen=api_calls[before:]
             assert seen==[('page-boot','','')],(name,seen)
+        open_people()
+    open_people()
     original_tab=b.evaluate("async()=> (await chrome.tabs.query({active:true,currentWindow:true}))[0].id")
     for name,size in [('middle',189),('overflow',251),('pinned',200),('retrypage',2),('prefix',3291)]:
         switch(name)
@@ -1217,7 +1230,10 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     expect(b.locator('.member').filter(has_text='@nova')).to_be_visible()
     b.wait_for_timeout(700)
     assert '@wrongcard' not in b.locator('body').inner_text()
-    b.locator('.member').filter(has_text='@nova').scroll_into_view_if_needed()
+    b.evaluate(
+        "()=>[...document.querySelectorAll('.member')]"
+        ".find(el=>el.textContent.includes('@nova'))?.scrollIntoView({block:'center'})"
+    )
     b.screenshot(path=screens/'partial.png',animations='disabled')
     click('[data-lists=back]')
     assert b.locator('[data-person=mira] .chip').inner_text()=='蓝 V'
@@ -1483,7 +1499,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
         if reveal:
             target=b.locator(reveal).first
             expect(target).to_be_visible()
-            target.scroll_into_view_if_needed()
+            b.evaluate("selector=>document.querySelector(selector)?.scrollIntoView({block:'center'})",reveal)
             b.wait_for_timeout(100)
         b.screenshot(path=screens/(name+'.png'),animations='disabled')
     capture('relations-link')
@@ -1500,7 +1516,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
         "els=>els.map(e=>({key:e.dataset.category,label:e.querySelector('span').textContent.trim(),value:e.querySelector('b').textContent.trim()}))"
     )
     assert [row['label'] for row in labels]==[
-        '总览','取关了我','账号异常','未回关','我没回关','真互关','全部关注','全部粉丝','历史'
+        '总览','取关了我','账号异常','对方未回关','我未回关','真互关','全部关注','全部粉丝','历史'
     ],labels
     assert [row['value'] for row in labels]==['完整','—','0','1','1','1','2','2','1'],labels
     expect(b.locator('[data-group=lost]')).to_be_disabled()
@@ -1521,7 +1537,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     expect(b.locator('[data-ignored-toggle]')).to_contain_text('显示已忽略 1')
     click('[data-group=following]')
     expect(b.locator('[data-person=other] .chip.ignored')).to_be_visible()
-    b.locator('[data-person=other]').scroll_into_view_if_needed()
+    b.evaluate("()=>document.querySelector('[data-person=other]')?.scrollIntoView({block:'center'})")
     b.wait_for_timeout(300)
     b.screenshot(path=screens/'meta-actions.png',animations='disabled')
     click('[data-meta-ignore=other]')
@@ -1536,6 +1552,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     expect(b.locator('[data-person=other]')).to_be_visible()
     b.reload()
     expect(b.locator('#status')).to_contain_text('@listuser',timeout=6000)
+    open_people()
     click('[data-lists=open]')
     click('[data-group=mutual]')
     expect(b.locator('[data-person=friend] .chip.white')).to_be_visible()
@@ -1552,7 +1569,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     click('[data-filter=none]')
     click('[data-person=oldfan]')
     expect(b.locator('[data-back]')).to_be_visible()
-    click('[data-tab=people]')
+    open_people()
     assert b.locator('#find').input_value()==''
     assert 'on' in (b.locator('[data-filter=all]').get_attribute('class') or '').split()
     assert not b.locator('[data-back]').count()
@@ -1741,7 +1758,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     assert [p['handle'] for p in saved_unfollow['relations:unfollowuser'][0]['followers']]==['stay']
     assert [p['handle'] for p in saved_unfollow['relations:unfollowuser'][0]['following']]==['stay','leave']
     assert saved_unfollow['history:unfollowuser'][0]['unfollowedMe']==1
-    assert '1' in saved_unfollow['mutual:unfollowuser']['ids']
+    assert '82' in saved_unfollow['mutual:unfollowuser']['ids']
     # A later scan with the same relationship must keep remembering the
     # historical mutual instead of dropping "unfollowed me" back to zero.
     scan()
@@ -1753,7 +1770,33 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
         "chrome.storage.local.get(['history:unfollowuser','mutual:unfollowuser'])"
     )
     assert repeated_unfollow['history:unfollowuser'][0]['unfollowedMe']==1
-    assert '1' in repeated_unfollow['mutual:unfollowuser']['ids']
+    assert '82' in repeated_unfollow['mutual:unfollowuser']['ids']
+    expect(b.locator('[data-unfollow=leave]')).to_be_visible()
+    relationship_state[('unfollowuser','leave')]={'following':True,'followed_by':False}
+    unfollow_pages=set(c.pages)
+    unfollow_tabs=set(sw.evaluate("async()=>(await chrome.tabs.query({})).map(t=>t.id)"))
+    x.evaluate("""()=>{
+      window.__lostBefore=[location.href,history.length,scrollY];
+    }""")
+    api_calls.clear()
+    b.locator('[data-unfollow=leave]').evaluate('el=>el.click()')
+    expect(b.locator('[role=status]')).to_contain_text('已取关 @leave',timeout=20000)
+    expect(b.locator('[data-person=leave]')).to_have_count(0)
+    assert api_calls.count(('destroy','82',''))==1,api_calls
+    assert not [call for call in api_calls if call[0]=='create'],api_calls
+    assert set(c.pages)==unfollow_pages
+    assert set(sw.evaluate("async()=>(await chrome.tabs.query({})).map(t=>t.id)"))==unfollow_tabs
+    assert x.evaluate("()=>JSON.stringify(__lostBefore)===JSON.stringify([location.href,history.length,scrollY])")
+    after_lost_unfollow=b.evaluate(
+        "chrome.storage.local.get(['relations:unfollowuser','people:unfollowuser','mutual:unfollowuser'])"
+    )
+    current_relation=after_lost_unfollow['relations:unfollowuser'][0]
+    assert [p['handle'] for p in current_relation['following']]==['stay']
+    assert current_relation['reportedFollowing']==1
+    assert all(p.get('mutual') is False for p in after_lost_unfollow['people:unfollowuser']
+               if p['handle']=='leave')
+    assert '82' in after_lost_unfollow['mutual:unfollowuser']['ids']
+    capture('relations-lost-unfollowed')
 
     # Six local analysis views render from the stored scans and observed posts.
     click('[data-tab=analysis]')
@@ -1900,7 +1943,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     click('[data-creator-sort=save]')
     expect(b.locator('.creatorCard').first).to_contain_text('@gamma')
     b.screenshot(path=screens/'feedsieve-creators.png',animations='disabled')
-    click('[data-tab=people]')
+    open_people()
 
     # First scan after upgrading from 0.1.14: old people rows only had mutual
     # flags and handles, so matched ids must migrate into the persistent baseline.
@@ -2101,6 +2144,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
         });
     }""")
     expect(b.locator('#status')).to_contain_text('@inlineflow',timeout=7000)
+    open_people()
     scan()
     expect(b.locator('#scanLists')).to_be_enabled(timeout=12000)
     expect(b.locator('#totalFans')).to_have_text('1')
@@ -2126,6 +2170,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
           '<main><a href="/'+name+'/followers">1 Followers</a></main>';
     }""",'spaflow')
     expect(b.locator('#status')).to_contain_text('@spaflow',timeout=7000)
+    open_people()
     spa.evaluate("""async()=>{
         document.cookie='ct0=spaflow; path=/';
         await fetch('/i/api/1.1/account/settings.json?fixture_account=spaflow',{
@@ -2298,7 +2343,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     expect(b.locator('.section-head h2')).to_have_text('Top creators')
     creator_text=b.locator('#panel').inner_text()
     assert not any('\u4e00'<=char<='\u9fff' for char in creator_text),creator_text
-    click('[data-tab=people]')
+    open_people()
     b.evaluate("""async()=>{
         const data=await chrome.storage.local.get('settings');
         await chrome.storage.local.set({settings:{...(data.settings||{}),language:'zh'}});
@@ -2312,9 +2357,9 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     switch('backupview')
     backup_at=b.evaluate('Date.now()')
     backup_members=[
-        {'id':'9000000000000000011','handle':'demo_user0','name':'Demo 0','badge':'blue'},
-        {'id':'9000000000000000012','handle':'demo_user1','name':'Demo 1','badge':'blue'},
-        {'id':'9000000000000000013','handle':'demo_user2','name':'Demo 2','badge':'blue'},
+        {'id':'1234567890123456789','handle':'zkcolab','name':'明明就很桃','badge':'blue'},
+        {'id':'2107870605630746626','handle':'holohx','name':'海外 Halo','badge':'blue'},
+        {'id':'2034300275838832640','handle':'justjack','name':'JustJack','badge':'blue'},
         {'id':'9000000000000000014','handle':'normalmutual','name':'正常互关','badge':'none'},
     ]
     b.evaluate("""async ({at,members})=>{
@@ -2346,7 +2391,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
             }],
         });
     }""",{'at':backup_at,'members':backup_members})
-    click('[data-tab=people]')
+    open_people()
     expect(b.locator('[data-group=lost] b')).to_have_text('—',timeout=6000)
     expect(b.locator('[data-group=lost]')).to_be_disabled()
 
@@ -2421,15 +2466,15 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     assert set(after_import['mutual:backupview']['ids'])==backup_ids
     assert after_import['relations:backupview'][0]['at']==backup_at
     assert after_import['meta:backupview']['id:'+backup_members[0]['id']]['note']=='=1+1 取关测试'
-    click('[data-tab=people]')
+    open_people()
     expect(b.locator('[data-group=lost]')).to_be_enabled(timeout=6000)
     expect(b.locator('[data-group=lost] b')).to_have_text('3')
     click('[data-group=lost]')
     expect(b.locator('.member')).to_have_count(3)
-    for handle in ('demo_user0','demo_user1','demo_user2'):
+    for handle in ('zkcolab','holohx','justjack'):
         expect(b.locator('[data-person='+handle+']')).to_be_visible()
     expect(b.locator('[data-person=normalmutual]')).to_have_count(0)
-    b.locator('.member').first.scroll_into_view_if_needed()
+    b.evaluate("()=>document.querySelector('.member')?.scrollIntoView({block:'center'})")
     b.screenshot(path=screens/'backup-restored-unfollows.png',animations='disabled')
 
     # Invalid backups are rejected before any storage write.
@@ -2459,12 +2504,12 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
         const stored=await chrome.storage.local.get('people:backupview');
         const rows=stored['people:backupview']||[];
         const current=rows.find(row=>row.id===id)||{
-            id,handle:'demo_user1',name:'Demo 1',badge:'blue',mutual:false,
+            id,handle:'holohx',name:'海外 Halo',badge:'blue',mutual:false,
             discovered:at,followed:null,read:true
         };
         await chrome.storage.local.set({'people:backupview':[
-            {...current,id,handle:'demo_user1',name:'Demo 1',discovered:at+1000,read:false},
-            {...current,id,handle:'demo_user1_old',name:'旧名字',discovered:at,read:true},
+            {...current,id,handle:'holohx',name:'海外 Halo',discovered:at+1000,read:false},
+            {...current,id,handle:'holohx_old',name:'旧名字',discovered:at,read:true},
         ]});
     }""",{'at':backup_at,'id':duplicate_id})
     b.wait_for_timeout(250)
@@ -2493,8 +2538,8 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
     exported_people=exported['records']['people:backupview']
     duplicate_rows=[row for row in exported_people if row.get('id')==duplicate_id]
     assert len(duplicate_rows)==1,duplicate_rows
-    assert duplicate_rows[0]['handle']=='demo_user1',duplicate_rows[0]
-    assert duplicate_rows[0]['name']=='Demo 1',duplicate_rows[0]
+    assert duplicate_rows[0]['handle']=='holohx',duplicate_rows[0]
+    assert duplicate_rows[0]['name']=='海外 Halo',duplicate_rows[0]
     assert 'paused' not in exported['records']
     assert not any(key.startswith('session:') or key.startswith('feedsieve:') for key in exported['records'])
     expect(b.locator('.backupStatus')).to_contain_text('已导出',timeout=6000)
@@ -2520,7 +2565,7 @@ fetch('/i/api/1.1/account/settings.json?fixture_account='+encodeURIComponent(fix
             restore.goto(restore_sw.url.rsplit('/',1)[0]+'/popup.html')
             restore.evaluate("async()=>chrome.storage.local.set({settings:{language:'en'}})")
             restore.reload()
-            restore.locator('[data-tab=settings]').click()
+            restore.locator('[data-home-tab=settings]').click()
             restore.locator('details#backupOptions summary').click()
             before_reference=restore.evaluate("chrome.storage.local.get(null)")
             with restore.expect_file_chooser(timeout=6000) as chooser_info:

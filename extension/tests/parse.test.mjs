@@ -161,3 +161,71 @@ test('DOM 观测行字段完整，粉丝未知', () => {
   assert.equal(o.sampledAt, sampledAt);
   assert.equal(o.duplicateRender, false);
 });
+
+test('响应提取会保留 note_tweet 全文和扩展字段', () => {
+  const full = '完整长文'.repeat(100);
+  const row = post({
+    legacy: {
+      ...post().legacy,
+      full_text: '完整长文...',
+      lang: 'zh',
+      quoted_status_id_str: '900',
+      in_reply_to_status_id_str: '901',
+    },
+    note_tweet: {note_tweet_results: {result: {text: full}}},
+  });
+  const [o] = extractObservations(response(row), 'for-you', sampledAt);
+  assert.equal(o.text, full);
+  assert.equal(o.textKind, 'full');
+  assert.equal(o.excerpt, full.slice(0, 180));
+  assert.equal(o.language, 'zh');
+  assert.equal(o.quoteId, '900');
+  assert.equal(o.isQuote, true);
+  assert.equal(o.parentId, '901');
+  assert.equal(o.isReply, true);
+});
+
+test('DOM 观测仅将页面正文标为摘要，并保留补充字段', () => {
+  const withText = domObservation({
+    postId: '123456789',
+    username: 'lowrise',
+    createdAt: '2026-12-17T11:50:00.000Z',
+    verified: false,
+    views: 8000,
+    likes: 1,
+    replies: 2,
+    retweets: 3,
+    text: '页面展示的正文',
+    language: 'zh',
+    links: ['https://example.com/a'],
+    mediaAlt: ['说明'],
+    hasMedia: true,
+    quoteId: '777',
+    parentId: '888',
+    isReply: true,
+    isQuote: true,
+  }, 'for-you', sampledAt);
+  assert.equal(withText.textKind, 'excerpt');
+  assert.equal(withText.text, '页面展示的正文');
+  assert.equal(withText.excerpt, '页面展示的正文');
+  assert.deepEqual(withText.links, ['https://example.com/a']);
+  assert.deepEqual(withText.mediaAlt, ['说明']);
+  assert.equal(withText.hasMedia, true);
+  assert.equal(withText.quoteId, '777');
+  assert.equal(withText.parentId, '888');
+  assert.equal(withText.isReply, true);
+  assert.equal(withText.isQuote, true);
+
+  const withoutText = domObservation({
+    postId: '123456790',
+    username: 'lowrise',
+    createdAt: '2026-12-17T11:50:00.000Z',
+    verified: false,
+    views: 8000,
+    likes: null,
+    replies: null,
+    retweets: null,
+  }, 'for-you', sampledAt);
+  assert.equal(withoutText.textKind, 'unavailable');
+  assert.equal(withoutText.text, undefined);
+});

@@ -1,9 +1,20 @@
 export type VerifiedType = 'blue' | 'business' | 'government' | 'none' | 'unknown';
 export type Mode = 'early' | 'validated' | 'lowFan';
 export type RankKind = 'growth' | 'views' | 'multiplier' | 'potential';
+export type TweetTextKind = 'full' | 'excerpt' | 'unavailable';
 
 export interface Observation {
   excerpt?:string;
+  text?:string;
+  textKind?:TweetTextKind;
+  language?:string;
+  links?:string[];
+  mediaAlt?:string[];
+  hasMedia?:boolean;
+  quoteId?:string;
+  isReply?:boolean;
+  isQuote?:boolean;
+  isRepost?:boolean;
   postId: string;
   authorId: string;
   avatar?: string;

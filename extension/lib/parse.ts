@@ -1,4 +1,5 @@
 import type { Observation, VerifiedType } from './metrics';
+import { parseTweetContent, TWEET_TEXT_LIMIT, type TweetContent } from './tweet-content.ts';
 
 type Json = Record<string, unknown>;
 
@@ -86,6 +87,7 @@ function extractPost(obj: Json, source: string, sampledAt: string): Observation 
   if (views === null) return null;
   const pm = isObj(legacy.public_metrics) ? legacy.public_metrics : null;
   const user = userInfoOf(obj);
+  const content = parseTweetContent(obj);
   return {
     postId,
     authorId: user?.id ?? postId,
@@ -99,6 +101,7 @@ function extractPost(obj: Json, source: string, sampledAt: string): Observation 
     likes: num(pm?.favorite_count) ?? num(legacy.favorite_count),
     replies: num(pm?.reply_count) ?? num(legacy.reply_count),
     retweets: num(pm?.retweet_count) ?? num(legacy.retweet_count),
+    ...content,
     replyTotal: 0,
     repliesRead: 0,
     duplicateRender: false,
@@ -161,9 +164,21 @@ export interface DomTweetFields {
   likes: number | null;
   replies: number | null;
   retweets: number | null;
+  text?: string;
+  textKind?: TweetContent['textKind'];
+  language?: string;
+  links?: string[];
+  mediaAlt?: string[];
+  hasMedia?: boolean;
+  quoteId?: string;
+  parentId?: string;
+  isReply?: boolean;
+  isQuote?: boolean;
+  isRepost?: boolean;
 }
 
 export function domObservation(f: DomTweetFields, source: string, sampledAt: string): Observation {
+  const text = typeof f.text === 'string' ? f.text.slice(0, TWEET_TEXT_LIMIT) : undefined;
   return {
     postId: f.postId,
     authorId: f.username,
@@ -177,6 +192,17 @@ export function domObservation(f: DomTweetFields, source: string, sampledAt: str
     likes: f.likes,
     replies: f.replies,
     retweets: f.retweets,
+    ...(text ? { text, excerpt: text.slice(0, 180) } : {}),
+    textKind: f.textKind ?? (text ? 'excerpt' : 'unavailable'),
+    ...(f.language ? { language: f.language } : {}),
+    ...(f.links?.length ? { links: f.links.slice() } : {}),
+    ...(f.mediaAlt?.length ? { mediaAlt: f.mediaAlt.slice() } : {}),
+    ...(typeof f.hasMedia === 'boolean' ? { hasMedia: f.hasMedia } : {}),
+    ...(f.quoteId ? { quoteId: f.quoteId } : {}),
+    ...(f.parentId ? { parentId: f.parentId } : {}),
+    ...(typeof f.isReply === 'boolean' ? { isReply: f.isReply } : {}),
+    ...(typeof f.isQuote === 'boolean' ? { isQuote: f.isQuote } : {}),
+    ...(typeof f.isRepost === 'boolean' ? { isRepost: f.isRepost } : {}),
     replyTotal: 0,
     repliesRead: 0,
     duplicateRender: false,
